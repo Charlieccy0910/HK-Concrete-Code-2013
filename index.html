@@ -7164,7 +7164,9 @@ window.RC_CALCULATORS = (function () {
       const { d: di, area: Ai } = layers[i];
       const eps = x > 1e-6 ? ecu * (x - di) / x : -0.01;
       const sig = Math.max(-fyd, Math.min(fyd, eps * Es));
-      const Fi = Ai * sig;
+      // Subtract displaced concrete stress (0.45 fcu) for bars inside stress block s (exact CoP Eq. 6.50 Anc = bh - Asc)
+      const sigNet = di < s ? (sig - fcd) : sig;
+      const Fi = Ai * sigNet;
       Fs += Fi;
       Ms += Fi * (h / 2 - di);
     }
@@ -8174,19 +8176,59 @@ window.RC_CALCULATORS = (function () {
     const ulsMaxV = Math.max(0, ...ulsResults.map(r => r.maxAbsV));
     const ulsMaxReactions = ulsFull.reactions.map((_, idx) => Math.max(...ulsResults.map(r => r.reactions[idx])));
 
-    // Envelope curve sampled along ulsFull.pts x-grid
-    const envPts = ulsFull.pts.map((pt, idx) => {
-      let mPos = pt.M, mNeg = pt.M, vMax = pt.V, vMin = pt.V;
-      for (let c = 1; c < ulsResults.length; c++) {
-        const rp = ulsResults[c].pts[idx];
-        if (!rp) continue;
-        if (rp.M > mPos) mPos = rp.M;
-        if (rp.M < mNeg) mNeg = rp.M;
-        if (rp.V > vMax) vMax = rp.V;
-        if (rp.V < vMin) vMin = rp.V;
+    // Envelope curve aligned by exact (spanIdx, a) across ALL ULS pattern cases (zero index drift!)
+    const evalCaseAt = (spanPts, aTarget, sideSign) => {
+      if (!spanPts.length) return { M: 0, V: 0 };
+      if (aTarget <= spanPts[0].a + 1e-7) return { M: spanPts[0].M, V: spanPts[0].V };
+      const last = spanPts[spanPts.length - 1];
+      if (aTarget >= last.a - 1e-7) return { M: last.M, V: last.V };
+      for (let i = 0; i < spanPts.length; i++) {
+        if (Math.abs(spanPts[i].a - aTarget) <= 1e-6) {
+          // If duplicate a (point-load shear jump), match requested side (-1 left, +1 right)
+          if (sideSign > 0 && i + 1 < spanPts.length && Math.abs(spanPts[i + 1].a - aTarget) <= 1e-6) {
+            return { M: spanPts[i + 1].M, V: spanPts[i + 1].V };
+          }
+          return { M: spanPts[i].M, V: spanPts[i].V };
+        }
+        if (i + 1 < spanPts.length && spanPts[i].a < aTarget && spanPts[i + 1].a > aTarget) {
+          const t = (aTarget - spanPts[i].a) / Math.max(1e-9, spanPts[i + 1].a - spanPts[i].a);
+          return {
+            M: spanPts[i].M + t * (spanPts[i + 1].M - spanPts[i].M),
+            V: spanPts[i].V + t * (spanPts[i + 1].V - spanPts[i].V)
+          };
+        }
       }
-      return { x: pt.x, a: pt.a, spanIdx: pt.spanIdx, mPos, mNeg, vMax, vMin, V: pt.V, M: pt.M };
-    });
+      return { M: last.M, V: last.V };
+    };
+
+    const envPts = [];
+    for (let s = 0; s < nSp; s++) {
+      const caseSpanPts = ulsResults.map(r => r.pts.filter(p => p.spanIdx === s));
+      const fullSpanPts = caseSpanPts[0];
+      // Collect union of all sample positions (including every pattern case's zero-shear peak)
+      const allA = [];
+      caseSpanPts.forEach(arr => {
+        for (let k = 0; k < arr.length; k++) {
+          const isDupRight = k > 0 && Math.abs(arr[k].a - arr[k - 1].a) <= 1e-6;
+          allA.push({ a: arr[k].a, side: isDupRight ? 1 : -1 });
+        }
+      });
+      allA.sort((p, q) => (Math.abs(p.a - q.a) > 1e-6 ? p.a - q.a : p.side - q.side));
+      const uniqA = allA.filter((it, idx) => idx === 0 || Math.abs(it.a - allA[idx - 1].a) > 1e-6 || it.side !== allA[idx - 1].side);
+
+      uniqA.forEach(({ a, side }) => {
+        const base = evalCaseAt(fullSpanPts, a, side);
+        let mPos = base.M, mNeg = base.M, vMax = base.V, vMin = base.V;
+        for (let c = 1; c < caseSpanPts.length; c++) {
+          const rp = evalCaseAt(caseSpanPts[c], a, side);
+          if (rp.M > mPos) mPos = rp.M;
+          if (rp.M < mNeg) mNeg = rp.M;
+          if (rp.V > vMax) vMax = rp.V;
+          if (rp.V < vMin) vMin = rp.V;
+        }
+        envPts.push({ x: nodeX[s] + a, a, spanIdx: s, mPos, mNeg, vMax, vMin, V: base.V, M: base.M });
+      });
+    }
 
     return {
       nodeX,
@@ -8390,7 +8432,7 @@ window.RC_CALCULATORS = (function () {
           <text x="${padL - 4}" y="${bmdZeroY - bmdHalf + 4}" text-anchor="end" font-size="8" fill="#b91c1c">${en ? "Hog -" : "負矩-"}${num(scaleM, 0)}</text>
           <text x="${padL - 4}" y="${bmdZeroY + bmdHalf + 3}" text-anchor="end" font-size="8" fill="#4338ca">${en ? "Sag +" : "正矩+"}${num(scaleM, 0)}</text>
           <text x="12" y="342" text-anchor="start" font-size="8" font-weight="bold" fill="#15803d">${capSvg ? (en ? "━ Solid Green Step: Provided ±Mu(x) Capacity" : "━ 綠色階梯實線：實配 ±Mu(x) 抗彎承載力") : ""}</text>
-          <text x="${W - 12}" y="342" text-anchor="end" font-size="8" fill="#059669">${en ? "--- Dashed: SLS Char. (1.0Gk+1.0Qk)" : "--- 虛線：SLS 特徵彎矩 (1.0Gk+1.0Qk)"}</text>
+          <text x="${W - 12}" y="342" text-anchor="end" font-size="8" fill="#059669">${en ? "--- Dashed: SLS Char. (1.0×Dead + 1.0×Live)" : "--- 虛線：SLS 特徵彎矩 (1.0×Dead + 1.0×Live)"}</text>
         </svg>
       </div>
     `;
@@ -8439,7 +8481,7 @@ window.RC_CALCULATORS = (function () {
         Mu = (st.Fc * zConc + st.Fsc * (d - dPrime)) / 1e6;
       } else {
         const zTens = Math.min(0.95 * d, d - st.s / 2);
-        Mu = (st.Fst * zTens) / 1e6;
+        Mu = (st.Fst * zTens - st.Fsc * Math.max(0, dPrime - st.s / 2)) / 1e6;
       }
       return { Mu: Math.max(0, Mu), x: xEq, xMax, overReinforced: false };
     }
@@ -9604,35 +9646,38 @@ window.RC_CALCULATORS = (function () {
           </div>
 
           <div class="grid grid-cols-2 gap-3 text-xs">
-            <label class="block"><span class="text-slate-600 font-medium">${L("梁寬 b (mm)", "Beam Width b (mm)")}</span>
+            <div class="col-span-2 flex items-center justify-between">
+              <span class="text-[11px] font-extrabold text-slate-700 tracking-wide">${L("📐 截面與材料（Section &amp; Materials）", "📐 Section &amp; Materials")}</span>
+            </div>
+            <label class="block"><span class="text-slate-600 font-medium">${L("梁寬 Width b (mm)", "Beam Width b (mm)")}</span>
               <input id="b_b" type="number" value="300" min="150" step="25" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">${L("梁高 h (mm)", "Beam Depth h (mm)")}</span>
+            <label class="block"><span class="text-slate-600 font-medium">${L("梁高 Depth h (mm)", "Beam Depth h (mm)")}</span>
               <input id="b_h" type="number" value="600" min="200" step="25" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">${L("名義保護層 c (mm)", "Nominal Cover c (mm)")}</span>
+            <label class="block"><span class="text-slate-600 font-medium">${L("保護層 Cover c (mm)", "Nominal Cover c (mm)")}</span>
               <input id="b_c" type="number" value="30" min="20" step="5" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">${L("混凝土等級 fcu (MPa)", "Concrete Grade fcu")}</span>
+            <label class="block"><span class="text-slate-600 font-medium">${L("混凝土等級 Concrete (fcu)", "Concrete Grade (fcu)")}</span>
               <select id="b_fcu" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none">
                 ${[25, 30, 35, 40, 45, 50, 55, 60, 70, 80].map(g => `<option value="${g}" ${g === 35 ? "selected" : ""}>C${g}</option>`).join("")}
               </select>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">${L("預設主筋 φ (mm)", "Default Main φ")}</span>
+            <label class="block"><span class="text-slate-600 font-medium">${L("主筋直徑 Main Bar φ", "Default Main Bar φ")}</span>
               <select id="b_dia" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none">
                 ${[16, 20, 25, 32, 40].map(d => `<option value="${d}" ${d === 25 ? "selected" : ""}>T${d}</option>`).join("")}
               </select>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">${L("預設箍筋 φv (mm)", "Default Link φv")}</span>
+            <label class="block"><span class="text-slate-600 font-medium">${L("箍筋直徑 Shear Link φv", "Default Link φv")}</span>
               <select id="b_link" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none">
                 ${[8, 10, 12].map(d => `<option value="${d}" ${d === 10 ? "selected" : ""}>T${d}</option>`).join("")}
               </select>
             </label>
 
-            <!-- 荷載分析區：支承條件、跨度、自重、SDL、LL、任意點／局部荷載 -->
-            <div id="b_load_panel" class="col-span-2 space-y-3 pt-2 border-t border-slate-100">
+            <!-- 荷載分析區：支承條件、跨度、自重、SDL、Live Load、任意點／局部荷載 -->
+            <div id="b_load_panel" class="col-span-2 space-y-3 pt-2.5 border-t border-slate-100">
               <label class="block">
-                <span class="font-bold text-blue-900">${L("支承與結構形式（Support &amp; Continuity）", "Support &amp; Beam Continuity")}</span>
+                <span class="font-extrabold text-blue-900">${L("⚖️ 支承與結構形式（Support &amp; Continuity）", "⚖️ Support &amp; Beam Continuity")}</span>
                 <select id="b_sys" class="mt-1 w-full rounded-lg border border-blue-200 px-2.5 py-1.5 bg-blue-50/50 focus:bg-white focus:border-blue-500 outline-none font-semibold text-slate-800">
                   <option value="ss">${L("簡支梁 Simply Supported (Pin–Roller, L/d=20)", "Simply Supported Beam (Pin–Roller, L/d=20)")}</option>
                   <option value="cant">${L("懸挑梁 Cantilever (左固端–右自由, L/d=7)", "Cantilever Beam (Fixed Left–Free Right, L/d=7)")}</option>
@@ -9655,23 +9700,28 @@ window.RC_CALCULATORS = (function () {
                 </label>
               </div>
 
-              <!-- 梁自重 + 全跨 SDL + 全跨 LL -->
+              <!-- 梁自重 + 附加恒載 SDL + 活荷載 Live Load -->
               <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
                 <div class="flex items-center justify-between gap-2">
                   <label class="flex items-center gap-1.5 cursor-pointer select-none">
                     <input id="b_sw_chk" type="checkbox" checked class="rounded border-slate-300 text-blue-600"/>
-                    <span class="font-bold text-slate-700">${L("自動計算梁自重 (24 kN/m³)", "Auto Beam Self-Weight (24 kN/m³)")}</span>
+                    <span class="font-bold text-slate-700">${L("自動計入梁自重 Self-Weight (24 kN/m³)", "Auto Beam Self-Weight (24 kN/m³)")}</span>
                   </label>
                   <span id="b_sw_badge" class="px-2 py-0.5 rounded bg-blue-100 text-blue-800 font-mono text-[11px] font-bold">4.32 kN/m</span>
                 </div>
                 <div class="grid grid-cols-2 gap-2">
-                  <label class="block"><span class="text-slate-600 font-medium">${L("線荷載附加恆載 SDL (kN/m)", "Line Load SDL, Gk (kN/m)")}</span>
-                    <input id="b_sdl" type="number" value="12.0" min="0" step="1" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-white focus:border-blue-500 outline-none"/>
+                  <label class="block">
+                    <span class="text-slate-700 font-semibold">${L("附加恒載 SDL (kN/m)", "Superimposed Dead — SDL (kN/m)")}</span>
+                    <span class="block text-[10px] text-slate-400">${L("樓板／飾面／間牆，不含梁自重", "Slab/finishes, excl. beam SW")}</span>
+                    <input id="b_sdl" type="number" value="12.0" min="0" step="1" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-white focus:border-blue-500 outline-none font-mono"/>
                   </label>
-                  <label class="block"><span class="text-slate-600 font-medium">${L("線荷載活載 Live Load (kN/m)", "Line Load Live, Qk (kN/m)")}</span>
-                    <input id="b_ll" type="number" value="10.0" min="0" step="1" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-white focus:border-blue-500 outline-none"/>
+                  <label class="block">
+                    <span class="text-slate-700 font-semibold">${L("活荷載 Live Load (kN/m)", "Live Load (kN/m)")}</span>
+                    <span class="block text-[10px] text-slate-400">${L("人流／傢俱等可變荷載", "Imposed / variable live load")}</span>
+                    <input id="b_ll" type="number" value="10.0" min="0" step="1" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-white focus:border-blue-500 outline-none font-mono"/>
                   </label>
                 </div>
+                <div id="b_load_preview" class="rounded-lg bg-blue-50/80 border border-blue-200/80 px-2.5 py-1.5 text-[10.5px] font-mono text-blue-950 leading-snug"></div>
                 <!-- 線荷載作用距離起點 x₁ → 終點 x₂ -->
                 <div class="pt-1.5 border-t border-slate-200/80 space-y-1.5">
                   <div class="flex items-center justify-between gap-2">
@@ -9756,8 +9806,8 @@ window.RC_CALCULATORS = (function () {
                 </label>
                 <label class="block"><span class="text-slate-500">${L("永久活載比例 ψ₂ (Cl. 2.3.3.3)", "Perm. Live Ratio ψ₂ (Cl. 2.3.3.3)")}</span>
                   <select id="b_psi2" class="mt-1 w-full rounded-lg border border-teal-200 px-2 py-1.5 bg-teal-50/40 focus:bg-white focus:border-teal-500 outline-none text-[11px]">
-                    <option value="0.25" selected>${L("0.25 — 住宅／辦公室 (25% Qk)", "0.25 — Domestic/Office (25% Qk)")}</option>
-                    <option value="0.75">${L("0.75 — 儲物／貨倉 (75% Qk)", "0.75 — Storage (75% Qk)")}</option>
+                    <option value="0.25" selected>${L("0.25 — 住宅／辦公室 (25% Live Load)", "0.25 — Domestic/Office (25% Live)")}</option>
+                    <option value="0.75">${L("0.75 — 儲物／貨倉 (75% Live Load)", "0.75 — Storage (75% Live)")}</option>
                   </select>
                 </label>
                 <label class="block"><span class="text-slate-500">${L("長期潛變係數 φc (Cl. 3.1.7)", "Creep Coeff. φc (Cl. 3.1.7)")}</span>
@@ -9801,22 +9851,26 @@ window.RC_CALCULATORS = (function () {
         return;
       }
       listEl.innerHTML = extraLoads.map(ld => {
+        const ulsBadge = 1.4 * (ld.gk || 0) + 1.6 * (ld.qk || 0);
         if (ld.type === "point") {
           return `
             <div class="p-2 rounded-lg bg-white border border-red-200/80 space-y-1.5" data-ld-id="${ld.id}">
-              <div class="flex items-center justify-between">
+              <div class="flex items-center justify-between gap-1">
                 <span class="text-[11px] font-bold text-red-700">${L("↓ 集中荷載 Point Load", "↓ Point Load")}</span>
-                <button type="button" data-del-ld="${ld.id}" class="text-slate-400 hover:text-red-600 text-xs font-bold px-1">✕</button>
+                <div class="flex items-center gap-1.5">
+                  <span data-ld-uls="${ld.id}" class="px-1.5 py-0.5 rounded bg-red-50 text-red-700 font-mono text-[10px] font-bold">ULS ${num(ulsBadge, 1)} kN</span>
+                  <button type="button" data-del-ld="${ld.id}" class="text-slate-400 hover:text-red-600 text-xs font-bold px-1">✕</button>
+                </div>
               </div>
               <div class="grid grid-cols-3 gap-1.5">
-                <label class="block"><span class="text-[10px] text-slate-500">Gk (kN)</span>
-                  <input type="number" step="5" min="0" value="${ld.gk}" data-ld-field="gk" data-ld-id="${ld.id}" class="w-full rounded border border-slate-200 px-1.5 py-1 bg-slate-50"/>
+                <label class="block"><span class="text-[10px] text-slate-600 font-medium">${L("恒載 SDL (kN)", "Dead / SDL (kN)")}</span>
+                  <input type="number" step="5" min="0" value="${ld.gk}" data-ld-field="gk" data-ld-id="${ld.id}" class="w-full rounded border border-slate-200 px-1.5 py-1 bg-slate-50 font-mono"/>
                 </label>
-                <label class="block"><span class="text-[10px] text-slate-500">Qk (kN)</span>
-                  <input type="number" step="5" min="0" value="${ld.qk}" data-ld-field="qk" data-ld-id="${ld.id}" class="w-full rounded border border-slate-200 px-1.5 py-1 bg-slate-50"/>
+                <label class="block"><span class="text-[10px] text-slate-600 font-medium">${L("活載 Live (kN)", "Live Load (kN)")}</span>
+                  <input type="number" step="5" min="0" value="${ld.qk}" data-ld-field="qk" data-ld-id="${ld.id}" class="w-full rounded border border-slate-200 px-1.5 py-1 bg-slate-50 font-mono"/>
                 </label>
-                <label class="block"><span class="text-[10px] text-slate-500">${L("位置 x (m)", "Pos x (m)")}</span>
-                  <input type="number" step="0.25" min="0" value="${ld.x}" data-ld-field="x" data-ld-id="${ld.id}" class="w-full rounded border border-slate-200 px-1.5 py-1 bg-slate-50"/>
+                <label class="block"><span class="text-[10px] text-slate-600 font-medium">${L("距左端 x (m)", "Pos x (m)")}</span>
+                  <input type="number" step="0.25" min="0" value="${ld.x}" data-ld-field="x" data-ld-id="${ld.id}" class="w-full rounded border border-slate-200 px-1.5 py-1 bg-slate-50 font-mono"/>
                 </label>
               </div>
             </div>
@@ -9824,22 +9878,25 @@ window.RC_CALCULATORS = (function () {
         }
         return `
           <div class="p-2 rounded-lg bg-white border border-amber-300/80 space-y-1.5" data-ld-id="${ld.id}">
-            <div class="flex items-center justify-between">
+            <div class="flex items-center justify-between gap-1">
               <span class="text-[11px] font-bold text-amber-800">${L("▤ 局部均佈荷載 Partial UDL", "▤ Partial UDL")}</span>
-              <button type="button" data-del-ld="${ld.id}" class="text-slate-400 hover:text-red-600 text-xs font-bold px-1">✕</button>
+              <div class="flex items-center gap-1.5">
+                <span data-ld-uls="${ld.id}" class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 font-mono text-[10px] font-bold">ULS ${num(ulsBadge, 1)} kN/m</span>
+                <button type="button" data-del-ld="${ld.id}" class="text-slate-400 hover:text-red-600 text-xs font-bold px-1">✕</button>
+              </div>
             </div>
             <div class="grid grid-cols-4 gap-1.5">
-              <label class="block"><span class="text-[10px] text-slate-500">Gk(kN/m)</span>
-                <input type="number" step="1" min="0" value="${ld.gk}" data-ld-field="gk" data-ld-id="${ld.id}" class="w-full rounded border border-slate-200 px-1.5 py-1 bg-slate-50"/>
+              <label class="block"><span class="text-[10px] text-slate-600 font-medium">${L("SDL(kN/m)", "SDL(kN/m)")}</span>
+                <input type="number" step="1" min="0" value="${ld.gk}" data-ld-field="gk" data-ld-id="${ld.id}" class="w-full rounded border border-slate-200 px-1.5 py-1 bg-slate-50 font-mono"/>
               </label>
-              <label class="block"><span class="text-[10px] text-slate-500">Qk(kN/m)</span>
-                <input type="number" step="1" min="0" value="${ld.qk}" data-ld-field="qk" data-ld-id="${ld.id}" class="w-full rounded border border-slate-200 px-1.5 py-1 bg-slate-50"/>
+              <label class="block"><span class="text-[10px] text-slate-600 font-medium">${L("Live(kN/m)", "Live(kN/m)")}</span>
+                <input type="number" step="1" min="0" value="${ld.qk}" data-ld-field="qk" data-ld-id="${ld.id}" class="w-full rounded border border-slate-200 px-1.5 py-1 bg-slate-50 font-mono"/>
               </label>
-              <label class="block"><span class="text-[10px] text-slate-500">x₁ (m)</span>
-                <input type="number" step="0.25" min="0" value="${ld.x1}" data-ld-field="x1" data-ld-id="${ld.id}" class="w-full rounded border border-slate-200 px-1.5 py-1 bg-slate-50"/>
+              <label class="block"><span class="text-[10px] text-slate-600 font-medium">${L("起點 x₁ (m)", "Start x₁")}</span>
+                <input type="number" step="0.25" min="0" value="${ld.x1}" data-ld-field="x1" data-ld-id="${ld.id}" class="w-full rounded border border-slate-200 px-1.5 py-1 bg-slate-50 font-mono"/>
               </label>
-              <label class="block"><span class="text-[10px] text-slate-500">x₂ (m)</span>
-                <input type="number" step="0.25" min="0" value="${ld.x2}" data-ld-field="x2" data-ld-id="${ld.id}" class="w-full rounded border border-slate-200 px-1.5 py-1 bg-slate-50"/>
+              <label class="block"><span class="text-[10px] text-slate-600 font-medium">${L("終點 x₂ (m)", "End x₂")}</span>
+                <input type="number" step="0.25" min="0" value="${ld.x2}" data-ld-field="x2" data-ld-id="${ld.id}" class="w-full rounded border border-slate-200 px-1.5 py-1 bg-slate-50 font-mono"/>
               </label>
             </div>
           </div>
@@ -9853,6 +9910,11 @@ window.RC_CALCULATORS = (function () {
           const item = extraLoads.find(l => l.id === id);
           if (item) {
             item[field] = Math.max(0, parseFloat(inp.value) || 0);
+            const ulsEl = listEl.querySelector(`[data-ld-uls="${id}"]`);
+            if (ulsEl) {
+              const u = 1.4 * (item.gk || 0) + 1.6 * (item.qk || 0);
+              ulsEl.textContent = `ULS ${num(u, 1)} ${item.type === "point" ? "kN" : "kN/m"}`;
+            }
             recalc(false);
           }
         });
@@ -10392,6 +10454,15 @@ window.RC_CALCULATORS = (function () {
         const sdlFull = Math.max(0, parseFloat((document.getElementById("b_sdl") || {}).value) || 0);
         const llFull = Math.max(0, parseFloat((document.getElementById("b_ll") || {}).value) || 0);
         const usePattern = (document.getElementById("b_pat_chk") || {}).checked !== false;
+        const loadPrevEl = document.getElementById("b_load_preview");
+        if (loadPrevEl) {
+          const deadTot = swUsed + sdlFull;
+          const ulsTot = 1.4 * deadTot + 1.6 * llFull;
+          loadPrevEl.innerHTML = L(
+            `總恒載 Dead = ${num(swUsed, 2)}(自重) + ${num(sdlFull, 1)}(SDL) = <strong>${num(deadTot, 2)}</strong> ｜ 活載 Live = <strong>${num(llFull, 1)}</strong> → <strong class="text-indigo-800">ULS = ${num(ulsTot, 2)} kN/m</strong>`,
+            `Total Dead = ${num(swUsed, 2)}(SW) + ${num(sdlFull, 1)}(SDL) = <strong>${num(deadTot, 2)}</strong> | Live = <strong>${num(llFull, 1)}</strong> → <strong class="text-indigo-800">ULS = ${num(ulsTot, 2)} kN/m</strong>`
+          );
+        }
 
         const LtotBeam = spans.reduce((s, v) => s + v, 0);
         const x1El = document.getElementById("b_udl_x1");
@@ -10537,7 +10608,7 @@ window.RC_CALCULATORS = (function () {
           const tBar = pickFaceBar("top", "M");
           const acrInfo = calcBeamAcr(b, c, linkDia, bBar.dia, bBar.count);
           slsCrackList.push({
-            titleZh: "跨中底面裂縫（準永久正彎矩 1.0Gk+ψ₂Qk）",
+            titleZh: "跨中底面裂縫（準永久正彎矩 Dead + ψ₂×Live）",
             titleEn: "Mid-Span Soffit Crack (Quasi-Perm. Sagging)",
             barLabel: `${bBar.count}T${bBar.dia}`,
             Msls: slsQpS.maxSag,
@@ -10615,7 +10686,7 @@ window.RC_CALCULATORS = (function () {
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div class="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-1">
-                <div class="font-extrabold text-indigo-900">${L("ULS 極限狀態（1.4Gk + 1.6Qk）", "ULS Ultimate (1.4Gk + 1.6Qk)")}</div>
+                <div class="font-extrabold text-indigo-900">${L("ULS 極限狀態（1.4×Dead + 1.6×Live）", "ULS Ultimate (1.4×Dead + 1.6×Live)")}</div>
                 <div>${L("最大正彎矩 M⁺ (Sagging)：", "Max Sagging M⁺:")} <strong class="font-mono text-indigo-800">+${num(ulsSag, 1)} kNm</strong></div>
                 <div>${L("最大負彎矩 M⁻ (Hogging)：", "Max Hogging M⁻:")} <strong class="font-mono text-red-700">${num(analysis.ulsMaxHog, 1)} kNm</strong></div>
                 <div>${L("最大剪力 V_ULS：", "Max Shear V_ULS:")} <strong class="font-mono text-slate-900">${num(V, 1)} kN</strong></div>
@@ -10623,8 +10694,8 @@ window.RC_CALCULATORS = (function () {
               </div>
               <div class="p-3 rounded-xl bg-emerald-50/60 border border-emerald-200 space-y-1">
                 <div class="font-extrabold text-emerald-900">${L("SLS 正常使用狀態（Cl. 2.3.3 &amp; Cl. 7.1）", "SLS Serviceability (Cl. 2.3.3 &amp; Cl. 7.1)")}</div>
-                <div>${L("特徵組合 (1.0Gk+1.0Qk)：", "Char. (1.0Gk+1.0Qk):")} <strong class="font-mono text-emerald-800">+${num(analysis.slsChar.maxSag, 1)} / ${num(analysis.slsChar.maxHog, 1)} kNm</strong></div>
-                <div>${L("準永久 (1.0Gk+0.25Qk)：", "Quasi-Perm (1.0Gk+0.25Qk):")} <strong class="font-mono text-slate-800">+${num(analysis.slsQp.maxSag, 1)} / ${num(analysis.slsQp.maxHog, 1)} kNm</strong></div>
+                <div>${L("特徵組合 (1.0×Dead + 1.0×Live)：", "Char. (1.0×Dead + 1.0×Live):")} <strong class="font-mono text-emerald-800">+${num(analysis.slsChar.maxSag, 1)} / ${num(analysis.slsChar.maxHog, 1)} kNm</strong></div>
+                <div>${L(`準永久組合 (Dead + ${num(psi2, 2)}×Live)：`, `Quasi-Perm (Dead + ${num(psi2, 2)}×Live):`)} <strong class="font-mono text-slate-800">+${num(analysis.slsQp.maxSag, 1)} / ${num(analysis.slsQp.maxHog, 1)} kNm</strong></div>
                 <div>${L("SLS 最大剪力 V_SLS：", "Max Shear V_SLS:")} <strong class="font-mono text-slate-900">${num(analysis.slsChar.maxAbsV, 1)} kN</strong></div>
                 <div class="text-[11px] text-slate-600 pt-0.5">${L("SLS 反力 (kN)：", "SLS React (kN):")} <span class="font-mono">${reactSlsStr}</span></div>
               </div>
@@ -10680,7 +10751,7 @@ window.RC_CALCULATORS = (function () {
         AsReq = (M * 1e6) / (0.87 * fy * z);
       } else {
         AsPrimeReq = ((K - Kprime) * fcu * b * d * d) / (Math.max(100, sigSc) * (d - dPrime));
-        AsReq = (Kprime * fcu * b * d * d) / (0.87 * fy * z) + (AsPrimeReq * sigSc) / (0.87 * fy);
+        AsReq = (Kprime * fcu * b * d * d) / (0.87 * fy * z) + ((K - Kprime) * fcu * b * d * d) / (0.87 * fy * (d - dPrime));
       }
 
       // Min/Max steel (Table 9.1 & Cl. 9.9.1.2)
@@ -10754,9 +10825,9 @@ window.RC_CALCULATORS = (function () {
       const KDefl = (M_for_defl * 1e6) / (fcu * b * dDefl * dDefl);
       const zDefl = Math.min(0.95 * dDefl, dDefl * (0.5 + Math.sqrt(Math.max(0.001, 0.25 - Math.min(KDefl, Kprime) / 0.9))));
       const AsReqDefl = (M_for_defl * 1e6) / (0.87 * fy * zDefl);
-      const fs = (2 / 3) * fy * (Math.min(AsReqDefl, AsProvDefl) / Math.max(1, AsProvDefl)) * (1 / bb);
+      const fs = Math.min(fy, (2 / 3) * fy * (AsReqDefl / Math.max(1, AsProvDefl)) * (1 / bb));
       const Mbd2 = (M_for_defl * 1e6) / (b * dDefl * dDefl);
-      const MFt = Math.min(2.0, 0.55 + (477 - fs) / (120 * (0.9 + Mbd2)));
+      const MFt = Math.max(0.4, Math.min(2.0, 0.55 + (477 - fs) / (120 * (0.9 + Mbd2))));
       const rhoComp100 = (100 * AsCompDefl) / (b * dDefl);
       const MFc = Math.min(1.5, 1 + rhoComp100 / (3 + rhoComp100));
       const longSpanFac = (!isCant && Lspan > 10) ? (10 / Lspan) : 1.0;
@@ -12223,7 +12294,7 @@ window.RC_CALCULATORS = (function () {
       return `
         <tr class="border-t border-slate-100">
           <td class="py-1.5 px-2 text-left">${typeTag}</td>
-          <td class="py-1.5 px-2 font-mono text-right">${num(r.uls, 1)} ${r.type === "point" ? "kN" : "kN/m"}<span class="block text-[10px] text-slate-400">Gk=${num(r.gk, 1)}, Qk=${num(r.qk, 1)}</span></td>
+          <td class="py-1.5 px-2 font-mono text-right">${num(r.uls, 1)} ${r.type === "point" ? "kN" : "kN/m"}<span class="block text-[10px] text-slate-400">SDL=${num(r.gk, 1)}, Live=${num(r.qk, 1)}</span></td>
           <td class="py-1.5 px-2 font-mono text-center">${posTxt}</td>
           <td class="py-1.5 px-2 font-mono text-right">${beffTxt}</td>
           <td class="py-1.5 px-2 font-mono text-right text-blue-800 font-bold">+${num(r.mPos, 2)} / −${num(r.mNeg, 2)}</td>
@@ -12353,34 +12424,49 @@ window.RC_CALCULATORS = (function () {
               </select>
             </label>
 
-            <label class="block"><span class="text-slate-600 font-medium">${L("板厚 h (mm)", "Slab Thickness h (mm)")}</span>
+            <label class="block"><span class="text-slate-600 font-medium">${L("板厚 Thickness h (mm)", "Slab Thickness h (mm)")}</span>
               <input id="s_h" type="number" value="175" min="100" step="5" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">${L("保護層 c (mm)", "Cover c (mm)")}</span>
+            <label class="block"><span class="text-slate-600 font-medium">${L("保護層 Cover c (mm)", "Nominal Cover c (mm)")}</span>
               <input id="s_c" type="number" value="25" min="15" step="5" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">${L("混凝土等級 fcu", "Concrete Grade fcu")}</span>
+            <label class="block"><span class="text-slate-600 font-medium">${L("混凝土等級 Concrete (fcu)", "Concrete Grade (fcu)")}</span>
               <select id="s_fcu" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none">
                 ${[25, 30, 35, 40, 45, 50, 60].map(g => `<option value="${g}" ${g === 35 ? "selected" : ""}>C${g}</option>`).join("")}
               </select>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">${L("主筋直徑 φ (mm)", "Main Bar Dia φ (mm)")}</span>
+            <label class="block"><span class="text-slate-600 font-medium">${L("主筋直徑 Main Bar φ", "Main Bar Dia φ")}</span>
               <select id="s_dia" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none">
                 ${[10, 12, 16, 20].map(d => `<option value="${d}" ${d === 10 ? "selected" : ""}>T${d}</option>`).join("")}
               </select>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">${L("短跨 Lx (m)", "Short Span Lx (m)")}</span>
+            <label class="block"><span class="text-slate-600 font-medium">${L("短跨 Short Span Lx (m)", "Short Span Lx (m)")}</span>
               <input id="s_lx" type="number" value="4.5" min="0.5" step="0.25" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">${L("長跨 Ly (m，雙向用)", "Long Span Ly (m, 2-Way)")}</span>
+            <label class="block"><span class="text-slate-600 font-medium">${L("長跨 Long Span Ly (m，雙向用)", "Long Span Ly (m, 2-Way)")}</span>
               <input id="s_ly" type="number" value="6.0" min="0.5" step="0.25" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">${L("附加恆載 Finishes (kPa)", "Superimposed Dead SDL (kPa)")}</span>
-              <input id="s_sdl" type="number" value="1.5" min="0" step="0.5" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
-            </label>
-            <label class="block"><span class="text-slate-600 font-medium">${L("特徵活載 Qk (kPa)", "Imposed Live Load Qk (kPa)")}</span>
-              <input id="s_ll" type="number" value="4.0" min="0" step="0.5" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
-            </label>
+
+            <!-- 樓板均佈面荷載：SDL + Live Load + 自動自重預覽 -->
+            <div class="col-span-2 p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-extrabold text-slate-800">${L("⚖️ 均佈面荷載（SDL &amp; Live Load）", "⚖️ Area Loads (SDL &amp; Live Load)")}</span>
+                <span class="text-[10px] text-slate-500">${L("板自重 SW 自動以 24 kN/m³ 計入", "Slab SW auto-added @ 24 kN/m³")}</span>
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <label class="block">
+                  <span class="text-slate-700 font-semibold">${L("附加恒載 SDL (kPa)", "Superimposed Dead — SDL (kPa)")}</span>
+                  <span class="block text-[10px] text-slate-400">${L("地台批盪／飾面／吊頂，不含板自重", "Screed/finishes/ceiling, excl. SW")}</span>
+                  <input id="s_sdl" type="number" value="1.5" min="0" step="0.5" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-white focus:border-blue-500 outline-none font-mono"/>
+                </label>
+                <label class="block">
+                  <span class="text-slate-700 font-semibold">${L("活荷載 Live Load (kPa)", "Live Load (kPa)")}</span>
+                  <span class="block text-[10px] text-slate-400">${L("住宅 2.0 / 辦公室 3.0 / 機房 5.0+", "Domestic 2.0 / Office 3.0 / Plant 5.0+")}</span>
+                  <input id="s_ll" type="number" value="4.0" min="0" step="0.5" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-white focus:border-blue-500 outline-none font-mono"/>
+                </label>
+              </div>
+              <div id="s_load_preview" class="rounded-lg bg-blue-50/80 border border-blue-200/80 px-2.5 py-1.5 text-[10.5px] font-mono text-blue-950 leading-snug"></div>
+            </div>
 
             <!-- 選填：樓板額外集中荷載（CoP Cl. 6.1.3.2(b)）與線荷載（間牆） -->
             <div class="col-span-2 pt-2.5 border-t border-slate-100 space-y-2">
@@ -12428,8 +12514,8 @@ window.RC_CALCULATORS = (function () {
                 </label>
                 <label class="block"><span class="text-slate-500">${L("永久活載比例 ψ₂ (Cl. 2.3.3.3)", "Perm. Live Ratio ψ₂ (Cl. 2.3.3.3)")}</span>
                   <select id="s_psi2" class="mt-1 w-full rounded-lg border border-teal-200 px-2 py-1.5 bg-teal-50/40 focus:bg-white focus:border-teal-500 outline-none text-[11px]">
-                    <option value="0.25" selected>${L("0.25 — 住宅／辦公室 (25% Qk)", "0.25 — Domestic/Office (25% Qk)")}</option>
-                    <option value="0.75">${L("0.75 — 儲物／貨倉 (75% Qk)", "0.75 — Storage (75% Qk)")}</option>
+                    <option value="0.25" selected>${L("0.25 — 住宅／辦公室 (25% Live Load)", "0.25 — Domestic/Office (25% Live)")}</option>
+                    <option value="0.75">${L("0.75 — 儲物／貨倉 (75% Live Load)", "0.75 — Storage (75% Live)")}</option>
                   </select>
                 </label>
                 <label class="block"><span class="text-slate-500">${L("長期潛變係數 φc (Cl. 3.1.7)", "Creep Coeff. φc (Cl. 3.1.7)")}</span>
@@ -12442,15 +12528,15 @@ window.RC_CALCULATORS = (function () {
             </div>
 
             <div class="col-span-2 pt-2 border-t border-slate-100">
-              <div class="font-bold text-slate-700 mb-2">${L("選填：局部集中荷載 / 無梁板衝切驗算 (Cl. 6.1.5.7)", "Optional: Concentrated Load / Flat Slab Punching (Cl. 6.1.5.7)")}</div>
+              <div class="font-bold text-slate-700 mb-2">${L("選填：局部柱荷載／無梁板快速衝切驗算 (Cl. 6.1.5.7)", "Optional: Quick Column / Flat Slab Punching (Cl. 6.1.5.7)")}</div>
               <div class="grid grid-cols-3 gap-2">
-                <label class="block"><span class="text-slate-500">${L("柱寬 c1 (mm)", "Col c1 (mm)")}</span>
+                <label class="block"><span class="text-slate-500">${L("柱寬 c1 (mm)", "Col Width c1 (mm)")}</span>
                   <input id="s_c1" type="number" value="400" min="150" step="50" class="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 bg-slate-50"/>
                 </label>
-                <label class="block"><span class="text-slate-500">${L("柱深 c2 (mm)", "Col c2 (mm)")}</span>
+                <label class="block"><span class="text-slate-500">${L("柱深 c2 (mm)", "Col Depth c2 (mm)")}</span>
                   <input id="s_c2" type="number" value="400" min="150" step="50" class="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 bg-slate-50"/>
                 </label>
-                <label class="block"><span class="text-slate-500">Veff (kN)</span>
+                <label class="block"><span class="text-slate-500">${L("有效衝切 Veff (kN, 0=關)", "Eff. Veff (kN, 0=Off)")}</span>
                   <input id="s_vp" type="number" value="0" min="0" step="20" class="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 bg-slate-50"/>
                 </label>
               </div>
@@ -12470,27 +12556,31 @@ window.RC_CALCULATORS = (function () {
         return;
       }
       box.innerHTML = slabExtraLoads.map((ld, idx) => {
+        const ulsVal = 1.4 * (ld.gk || 0) + 1.6 * (ld.qk || 0);
         if (ld.type === "point") {
           return `
             <div class="p-2.5 rounded-xl bg-rose-50/50 border border-rose-200 space-y-1.5 text-[11px]">
               <div class="flex items-center justify-between gap-2">
                 <span class="font-extrabold text-rose-900">P${idx + 1} — ${L("集中荷載 Point Load (Cl. 6.1.3.2(b))", "Point Load (Cl. 6.1.3.2(b))")}</span>
-                <button type="button" data-rm-sload="${ld.id}" class="text-slate-400 hover:text-red-600 font-bold px-1.5">✕</button>
+                <div class="flex items-center gap-1.5">
+                  <span data-sload-uls="${ld.id}" class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-mono text-[10px] font-bold">ULS ${num(ulsVal, 1)} kN</span>
+                  <button type="button" data-rm-sload="${ld.id}" class="text-slate-400 hover:text-red-600 font-bold px-1.5">✕</button>
+                </div>
               </div>
               <div class="grid grid-cols-3 gap-1.5">
-                <label class="block"><span class="text-[10px] text-slate-600">Gk (kN)</span>
+                <label class="block"><span class="text-[10px] text-slate-600 font-medium">${L("恒載 SDL (kN)", "Dead / SDL (kN)")}</span>
                   <input type="number" data-sload-id="${ld.id}" data-sload-k="gk" value="${ld.gk}" min="0" step="2" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
                 </label>
-                <label class="block"><span class="text-[10px] text-slate-600">Qk (kN)</span>
+                <label class="block"><span class="text-[10px] text-slate-600 font-medium">${L("活載 Live (kN)", "Live Load (kN)")}</span>
                   <input type="number" data-sload-id="${ld.id}" data-sload-k="qk" value="${ld.qk}" min="0" step="2" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
                 </label>
-                <label class="block"><span class="text-[10px] text-slate-600">${L("位置 x (m)", "Pos x (m)")}</span>
+                <label class="block"><span class="text-[10px] text-slate-600 font-medium">${L("距支座 x (m)", "Pos x (m)")}</span>
                   <input type="number" data-sload-id="${ld.id}" data-sload-k="x" value="${ld.x}" min="0.05" step="0.25" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
                 </label>
-                <label class="block"><span class="text-[10px] text-slate-600">${L("沿跨長 ax (mm)", "Span ax (mm)")}</span>
+                <label class="block"><span class="text-[10px] text-slate-600">${L("承壓沿跨 ax(mm)", "Pad ax (mm)")}</span>
                   <input type="number" data-sload-id="${ld.id}" data-sload-k="ax" value="${ld.ax}" min="50" step="50" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
                 </label>
-                <label class="block"><span class="text-[10px] text-slate-600">${L("荷載寬 ay (mm)", "Width ay (mm)")}</span>
+                <label class="block"><span class="text-[10px] text-slate-600">${L("承壓寬度 ay(mm)", "Pad ay (mm)")}</span>
                   <input type="number" data-sload-id="${ld.id}" data-sload-k="ay" value="${ld.ay}" min="50" step="50" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
                 </label>
                 <label class="block"><span class="text-[10px] text-slate-600">${L("距自由邊 eu(m)", "Free Edge eu(m)")}</span>
@@ -12505,7 +12595,10 @@ window.RC_CALCULATORS = (function () {
           <div class="p-2.5 rounded-xl bg-amber-50/50 border border-amber-200 space-y-1.5 text-[11px]">
             <div class="flex items-center justify-between gap-2">
               <span class="font-extrabold text-amber-900">L${idx + 1} — ${L("線荷載 Line Load (間牆)", "Line Load (Partition)")}</span>
-              <button type="button" data-rm-sload="${ld.id}" class="text-slate-400 hover:text-red-600 font-bold px-1.5">✕</button>
+              <div class="flex items-center gap-1.5">
+                <span data-sload-uls="${ld.id}" class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-mono text-[10px] font-bold">ULS ${num(ulsVal, 1)} kN/m</span>
+                <button type="button" data-rm-sload="${ld.id}" class="text-slate-400 hover:text-red-600 font-bold px-1.5">✕</button>
+              </div>
             </div>
             <div class="grid grid-cols-3 gap-1.5">
               <label class="col-span-3 block"><span class="text-[10px] text-slate-600">${L("佈置方向", "Orientation")}</span>
@@ -12514,17 +12607,17 @@ window.RC_CALCULATORS = (function () {
                   <option value="para_span" ${isPara ? "selected" : ""}>${L("∥ 沿跨度方向（間牆沿 Lx 走，依 beff 分佈）", "∥ Parallel to Span Lx (spread over beff)")}</option>
                 </select>
               </label>
-              <label class="block"><span class="text-[10px] text-slate-600">gk (kN/m)</span>
+              <label class="block"><span class="text-[10px] text-slate-600 font-medium">${L("恒載 SDL (kN/m)", "SDL (kN/m)")}</span>
                 <input type="number" data-sload-id="${ld.id}" data-sload-k="gk" value="${ld.gk}" min="0" step="1" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
               </label>
-              <label class="block"><span class="text-[10px] text-slate-600">qk (kN/m)</span>
+              <label class="block"><span class="text-[10px] text-slate-600 font-medium">${L("活載 Live (kN/m)", "Live (kN/m)")}</span>
                 <input type="number" data-sload-id="${ld.id}" data-sload-k="qk" value="${ld.qk}" min="0" step="1" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
               </label>
               ${!isPara
-                ? `<label class="block"><span class="text-[10px] text-slate-600">${L("位置 x (m)", "Pos x (m)")}</span>
+                ? `<label class="block"><span class="text-[10px] text-slate-600 font-medium">${L("距支座 x (m)", "Pos x (m)")}</span>
                      <input type="number" data-sload-id="${ld.id}" data-sload-k="x" value="${ld.x}" min="0.05" step="0.25" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
                    </label>`
-                : `<label class="block"><span class="text-[10px] text-slate-600">${L("牆厚 tw (mm)", "Wall tw (mm)")}</span>
+                : `<label class="block"><span class="text-[10px] text-slate-600 font-medium">${L("牆厚 tw (mm)", "Wall tw (mm)")}</span>
                      <input type="number" data-sload-id="${ld.id}" data-sload-k="tw" value="${ld.tw || 150}" min="50" step="25" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
                    </label>
                    <label class="col-span-3 block"><span class="text-[10px] text-slate-600">${L("距自由邊距離 eu (m，0 = 內區無自由邊折減)", "Dist. to Unsupported Edge eu (m, 0 = Interior)")}</span>
@@ -12554,6 +12647,11 @@ window.RC_CALCULATORS = (function () {
             renderSlabExtraLoadsUI();
           } else {
             item[key] = parseFloat(el.value) || 0;
+            const ulsEl = box.querySelector(`[data-sload-uls="${id}"]`);
+            if (ulsEl) {
+              const u = 1.4 * (item.gk || 0) + 1.6 * (item.qk || 0);
+              ulsEl.textContent = `ULS ${num(u, 1)} ${item.type === "point" ? "kN" : "kN/m"}`;
+            }
           }
           recalc();
         };
@@ -12596,6 +12694,13 @@ window.RC_CALCULATORS = (function () {
       const sw = 24 * (h / 1000);
       const gk = sw + sdl;
       const nULS = 1.4 * gk + 1.6 * ll; // kN/m²
+      const sLoadPrevEl = document.getElementById("s_load_preview");
+      if (sLoadPrevEl) {
+        sLoadPrevEl.innerHTML = L(
+          `板自重 SW = ${num(sw, 2)} + SDL ${num(sdl, 2)} = 總恒載 Dead <strong>${num(gk, 2)}</strong> ｜ 活載 Live = <strong>${num(ll, 2)}</strong> → <strong class="text-indigo-800">ULS = ${num(nULS, 2)} kPa</strong>`,
+          `Slab SW = ${num(sw, 2)} + SDL ${num(sdl, 2)} = Dead <strong>${num(gk, 2)}</strong> | Live = <strong>${num(ll, 2)}</strong> → <strong class="text-indigo-800">ULS = ${num(nULS, 2)} kPa</strong>`
+        );
+      }
       const sWlim = parseFloat((document.getElementById("s_wlim") || {}).value || "0.3") || 0.3;
       const sPsi2 = parseFloat((document.getElementById("s_psi2") || {}).value || "0.25") || 0.25;
       const sPhiC = Math.max(0, Math.min(6, parseFloat((document.getElementById("s_phi_c") || {}).value || "2.0")));
@@ -12699,8 +12804,8 @@ window.RC_CALCULATORS = (function () {
 
         // Short-Span Deflection Check (Cl. 7.3.4 — check shorter span lx!)
         const basicLD = caseObj.basicLD;
-        const fs = (2 / 3) * fy * (desSxPos.AsReq / Math.max(1, desSxPos.usedBar.area));
-        const MFt = Math.min(2.0, 0.55 + (477 - fs) / (120 * (0.9 + (mSxPos * 1e6) / (1000 * dx * dx))));
+        const fs = Math.min(fy, (2 / 3) * fy * (desSxPos.AsReq / Math.max(1, desSxPos.usedBar.area)));
+        const MFt = Math.max(0.4, Math.min(2.0, 0.55 + (477 - fs) / (120 * (0.9 + (mSxPos * 1e6) / (1000 * dx * dx)))));
         const allowLD = basicLD * MFt * (lx > 10 ? (10 / lx) : 1);
         const actualLD = (lx * 1000) / dx;
         const deflOk = actualLD <= allowLD;
@@ -13081,7 +13186,7 @@ window.RC_CALCULATORS = (function () {
             <div class="grid grid-cols-1 md:grid-cols-12 gap-3 items-start">
               <div class="md:col-span-5 space-y-2 text-xs">
                 <div class="grid grid-cols-2 gap-2">
-                  <div class="bg-slate-50 rounded-lg p-2.5"><div class="text-slate-500">${L("ULS 荷載 n", "ULS Load n")}</div><div class="font-mono font-bold text-slate-900 text-sm">${num(nULS, 2)} kPa</div><div class="text-[10px] text-slate-400">Gk=${num(gk, 2)}, Qk=${num(ll, 1)}</div></div>
+                  <div class="bg-slate-50 rounded-lg p-2.5"><div class="text-slate-500">${L("ULS 荷載 n", "ULS Load n")}</div><div class="font-mono font-bold text-slate-900 text-sm">${num(nULS, 2)} kPa</div><div class="text-[10px] text-slate-400">Dead=${num(gk, 2)}, Live=${num(ll, 1)}</div></div>
                   <div class="bg-slate-50 rounded-lg p-2.5"><div class="text-slate-500">${L("基準項 n·lx²", "Base n·lx²")}</div><div class="font-mono font-bold text-blue-700 text-sm">${num(nULS * lx * lx, 1)}</div><div class="text-[10px] text-slate-400">lx=${num(lx, 2)}m (Eq.6.28/29)</div></div>
                   <div class="bg-slate-50 rounded-lg p-2.5"><div class="text-slate-500">${L("有效高度 dx/dy", "Eff. dx / dy")}</div><div class="font-mono font-bold text-slate-900 text-sm">${num(dx, 0)} / ${num(dy, 0)}</div></div>
                   <div class="bg-slate-50 rounded-lg p-2.5"><div class="text-slate-500">${L("最小配筋 As,min", "Min Steel As,min")}</div><div class="font-mono font-bold text-slate-900 text-sm">${num(AsMin, 0)} mm²/m</div><div class="text-[10px] text-slate-400">${num(minRhoPct, 2)}% bh</div></div>
@@ -13328,8 +13433,8 @@ window.RC_CALCULATORS = (function () {
       const shear1Ok = v1 <= vc1;
 
       // Deflection (Cl. 7.3.4 — evaluated at mid-span / cantilever root)
-      const fs = (2 / 3) * fy * (flexSpan.AsReq / Math.max(1, mainBarMid.area));
-      const MFt = Math.min(2.0, 0.55 + (477 - fs) / (120 * (0.9 + (mxSpan * 1e6) / (1000 * dx * dx))));
+      const fs = Math.min(fy, (2 / 3) * fy * (flexSpan.AsReq / Math.max(1, mainBarMid.area)));
+      const MFt = Math.max(0.4, Math.min(2.0, 0.55 + (477 - fs) / (120 * (0.9 + (mxSpan * 1e6) / (1000 * dx * dx)))));
       const allowLD = basicLD * MFt * ((!isCant && lx > 10) ? (10 / lx) : 1);
       const actualLD = (lx * 1000) / dx;
       const deflOk = actualLD <= allowLD;
@@ -13813,7 +13918,7 @@ window.RC_CALCULATORS = (function () {
           </div>
           <div class="text-xs text-slate-500 mb-3">${momentNote}</div>
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs mb-3">
-            <div class="bg-slate-50 rounded-lg p-2.5"><div class="text-slate-500">ULS 均佈荷載 n</div><div class="font-mono font-bold text-slate-900 text-sm">${num(nULS, 2)} kPa</div><div class="text-[10px] text-slate-400">Gk=${num(gk, 2)}, Qk=${num(ll, 1)}</div></div>
+            <div class="bg-slate-50 rounded-lg p-2.5"><div class="text-slate-500">${L("ULS 均佈荷載 n", "ULS Area Load n")}</div><div class="font-mono font-bold text-slate-900 text-sm">${num(nULS, 2)} kPa</div><div class="text-[10px] text-slate-400">Dead=${num(gk, 2)}, Live=${num(ll, 1)}</div></div>
             <div class="bg-slate-50 rounded-lg p-2.5"><div class="text-slate-500">主向彎矩 mx</div><div class="font-mono font-bold text-blue-700 text-sm">${num(mx, 2)} kNm/m</div>${sType === "1way-cont" && extra1.hasLoads ? `<div class="text-[10px] text-slate-400">M⁺=${num(mxSpan, 1)} / M⁻=${num(mxSup, 1)}</div>` : ""}</div>
             <div class="bg-slate-50 rounded-lg p-2.5"><div class="text-slate-500">有效高度 dx / dy</div><div class="font-mono font-bold text-slate-900 text-sm">${num(dx, 0)} / ${num(dy, 0)}</div></div>
             <div class="bg-slate-50 rounded-lg p-2.5"><div class="text-slate-500">K / K'</div><div class="font-mono font-bold text-slate-900 text-sm">${num(Kx, 3)} / ${num(Kprime, 3)}</div></div>
@@ -14045,32 +14150,33 @@ window.RC_CALCULATORS = (function () {
           </div>
 
           <div class="grid grid-cols-2 gap-3 text-xs">
-            <label class="block"><span class="text-slate-600 font-medium">柱寬 b (mm)</span>
-              <input id="c_b" type="number" value="400" min="200" step="25" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50"/>
+            <div class="col-span-2 text-[11px] font-extrabold text-slate-700">${L("📐 柱截面與材料（Section &amp; Materials）", "📐 Section &amp; Materials")}</div>
+            <label class="block"><span class="text-slate-600 font-medium">${L("柱寬 Width b (mm)", "Column Width b (mm)")}</span>
+              <input id="c_b" type="number" value="400" min="200" step="25" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">柱深 h (mm)</span>
-              <input id="c_h" type="number" value="550" min="200" step="25" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50"/>
+            <label class="block"><span class="text-slate-600 font-medium">${L("柱深 Depth h (mm)", "Column Depth h (mm)")}</span>
+              <input id="c_h" type="number" value="550" min="200" step="25" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">淨高 lo (m)</span>
-              <input id="c_lo" type="number" value="4.0" min="1.5" step="0.25" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50"/>
+            <label class="block"><span class="text-slate-600 font-medium">${L("樓層淨高 Clear Height lo (m)", "Clear Height lo (m)")}</span>
+              <input id="c_lo" type="number" value="4.0" min="1.5" step="0.25" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">混凝土等級 fcu</span>
-              <select id="c_fcu" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50">
+            <label class="block"><span class="text-slate-600 font-medium">${L("混凝土等級 Concrete (fcu)", "Concrete Grade (fcu)")}</span>
+              <select id="c_fcu" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none">
                 ${[30, 35, 40, 45, 50, 60, 70, 80].map(g => `<option value="${g}" ${g === 40 ? "selected" : ""}>C${g}</option>`).join("")}
               </select>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">側移約束類型</span>
-              <select id="c_braced" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50">
-                <option value="1" selected>Braced 有支承柱</option>
-                <option value="0">Unbraced 無支承柱</option>
+            <label class="block"><span class="text-slate-600 font-medium">${L("側移約束 Bracing Type", "Bracing / Sway Type")}</span>
+              <select id="c_braced" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none">
+                <option value="1" selected>${L("Braced 有支承柱（剪力牆抗側）", "Braced Column (Lateral walls)")}</option>
+                <option value="0">${L("Unbraced 無支承柱（框架側移）", "Unbraced Column (Sway frame)")}</option>
               </select>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">縱筋直徑 φ / 保護層</span>
+            <label class="block"><span class="text-slate-600 font-medium">${L("主筋直徑 φ / 保護層 (mm)", "Main Bar φ / Cover (mm)")}</span>
               <div class="flex gap-1.5 mt-1">
                 <select id="c_dia" class="w-1/2 rounded-lg border border-slate-200 px-1.5 py-1.5 bg-slate-50">
                   ${[16, 20, 25, 32, 40].map(d => `<option value="${d}" ${d === 25 ? "selected" : ""}>T${d}</option>`).join("")}
                 </select>
-                <input id="c_cov" type="number" value="35" min="20" step="5" class="w-1/2 rounded-lg border border-slate-200 px-2 py-1.5 bg-slate-50" title="保護層 (mm)"/>
+                <input id="c_cov" type="number" value="35" min="20" step="5" class="w-1/2 rounded-lg border border-slate-200 px-2 py-1.5 bg-slate-50" title="${L("名義保護層 (mm)", "Nominal Cover (mm)")}"/>
               </div>
             </label>
 
@@ -14103,21 +14209,26 @@ window.RC_CALCULATORS = (function () {
               <div id="c_cond_warn" class="hidden text-[11px] font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded-lg px-2.5 py-1.5"></div>
             </div>
 
-            <label class="block"><span class="text-slate-600 font-medium">設計軸力 N (kN)</span>
-              <input id="c_N" type="number" value="3200" min="0" step="100" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50"/>
-            </label>
-            <label class="block"><span class="text-slate-600 font-medium">強軸彎矩 Mx (kNm)</span>
-              <input id="c_Mx" type="number" value="180" min="0" step="10" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50"/>
-            </label>
-            <label class="block"><span class="text-slate-600 font-medium">弱軸彎矩 My (kNm)</span>
-              <input id="c_My" type="number" value="60" min="0" step="10" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50"/>
-            </label>
-            <label class="block flex items-end pb-1.5 cursor-pointer select-none">
-              <span class="flex items-center gap-1.5">
-                <input id="c_duct" type="checkbox" checked class="rounded border-slate-300 text-indigo-600"/>
-                <span class="font-semibold text-slate-700">Cl. 9.9.2 延性柱</span>
-              </span>
-            </label>
+            <div class="col-span-2 p-3 rounded-xl bg-blue-50/50 border border-blue-200/80 space-y-2">
+              <div class="text-[11px] font-extrabold text-blue-900">${L("⚖️ 設計內力 — 極限狀態 ULS（Design Forces）", "⚖️ Ultimate Design Forces (ULS)")}</div>
+              <div class="grid grid-cols-2 gap-2.5">
+                <label class="block"><span class="text-slate-700 font-semibold">${L("軸壓力 Axial Load N (kN)", "Axial Load N (kN)")}</span>
+                  <input id="c_N" type="number" value="3200" min="0" step="100" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-white font-mono"/>
+                </label>
+                <label class="block"><span class="text-slate-700 font-semibold">${L("強軸彎矩 Major Mx (kNm)", "Major Moment Mx (kNm)")}</span>
+                  <input id="c_Mx" type="number" value="180" min="0" step="10" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-white font-mono"/>
+                </label>
+                <label class="block"><span class="text-slate-700 font-semibold">${L("弱軸彎矩 Minor My (kNm)", "Minor Moment My (kNm)")}</span>
+                  <input id="c_My" type="number" value="60" min="0" step="10" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-white font-mono"/>
+                </label>
+                <label class="block flex items-end pb-1.5 cursor-pointer select-none">
+                  <span class="flex items-center gap-1.5">
+                    <input id="c_duct" type="checkbox" checked class="rounded border-slate-300 text-indigo-600"/>
+                    <span class="font-semibold text-slate-700">${L("Cl. 9.9.2 延性柱設計", "Cl. 9.9.2 Ductile Col.")}</span>
+                  </span>
+                </label>
+              </div>
+            </div>
             <div class="col-span-2 pt-2 border-t border-slate-100">
               <label class="block">
                 <span class="font-bold text-indigo-800">${en ? "Optional: Check Trial Total Bars (0 = Auto)" : "選填：校核實配縱筋總枝數（填 0 = 自動選筋）"}</span>
@@ -14190,7 +14301,15 @@ window.RC_CALCULATORS = (function () {
       const isSlenderX = slendX >= slimLim;
       const isSlenderY = slendY >= slimLim;
       const isSlender = isSlenderX || isSlenderY;
-      const maxLoOk = lo <= 60 * Math.min(b, h);
+      // CoP 2013 Cl. 6.2.1.1(g) Eq. 6.46 & 6.47: lo <= 60b normally, or min(60b, 100b²/h) for unbraced free-end column
+      const bMinCol = Math.min(b, h);
+      const hMaxCol = Math.max(b, h);
+      const isUnbracedFreeEnd = !isBraced && (xt === 4 || yt === 4);
+      const maxLoLim = isUnbracedFreeEnd
+        ? Math.min(60 * bMinCol, (100 * bMinCol * bMinCol) / hMaxCol)
+        : (60 * bMinCol);
+      const maxLoLimLabel = isUnbracedFreeEnd ? "min(60b, 100b²/h)" : "60b";
+      const maxLoOk = lo <= maxLoLim + 1e-6;
 
       // 2. Min eccentricity & Slender additional moment (K = 1.0 conservative)
       const eminX = Math.min(0.05 * h, 20);
@@ -14294,8 +14413,8 @@ window.RC_CALCULATORS = (function () {
       }
       if (!maxLoOk) {
         colSugg.push(en
-          ? `Clear height lo (${num(lo, 0)} mm) exceeds 60b (${60 * Math.min(b, h)} mm): increase minimum column dimension b or add lateral bracing.`
-          : `淨高 lo（${num(lo, 0)} mm）超過 60b（${60 * Math.min(b, h)} mm）上限：請加大柱短邊或增設側向支撐。`
+          ? `Clear height lo (${num(lo, 0)} mm) exceeds CoP Cl. 6.2.1.1(g) ${maxLoLimLabel} limit (${num(maxLoLim, 0)} mm): increase minimum column dimension b or add lateral bracing.`
+          : `淨高 lo（${num(lo, 0)} mm）超過 CoP Cl. 6.2.1.1(g) ${maxLoLimLabel} 上限（${num(maxLoLim, 0)} mm）：請加大柱短邊或增設側向支撐。`
         );
       }
 
@@ -14319,10 +14438,10 @@ window.RC_CALCULATORS = (function () {
           detailEn: `Prov ρ = ${num(rhoProv, 2)}% / Limit ${maxRho}% (min 0.8%)`
         },
         {
-          labelZh: "最大淨高細長比 (lo / 60b)", labelEn: "Max Height Limit (lo / 60b)",
-          ratio: lo / (60 * Math.min(b, h)),
-          detailZh: `lo = ${num(lo / 1000, 2)} m / 上限 ${num(60 * Math.min(b, h) / 1000, 2)} m`,
-          detailEn: `lo = ${num(lo / 1000, 2)} m / Limit ${num(60 * Math.min(b, h) / 1000, 2)} m`
+          labelZh: `最大淨高細長比 (lo / ${maxLoLimLabel})`, labelEn: `Max Height Limit (lo / ${maxLoLimLabel})`,
+          ratio: lo / Math.max(1, maxLoLim),
+          detailZh: `lo = ${num(lo / 1000, 2)} m / 上限 ${num(maxLoLim / 1000, 2)} m`,
+          detailEn: `lo = ${num(lo / 1000, 2)} m / Limit ${num(maxLoLim / 1000, 2)} m`
         }
       ], colSugg,
         provColN > 0 ? `校核模式：實配 ${barCount}T${dia} (${num(AscProv, 0)} mm²，ρ = ${num(rhoProv, 2)}%)` : `自動選筋模式：建議 ${barCount}T${dia} (${num(AscProv, 0)} mm²，ρ = ${num(rhoProv, 2)}%)`,
@@ -14334,7 +14453,7 @@ window.RC_CALCULATORS = (function () {
         <div class="bg-white border border-slate-200 rounded-2xl p-5 shadow-2xs">
           <div class="flex items-center justify-between gap-2 mb-3">
             <h4 class="text-sm font-extrabold text-slate-900">1. 細長比分類與二階附加彎矩（Cl. 6.2.1.1 – 6.2.1.3）</h4>
-            ${badge(maxLoOk, isSlender ? "細長柱（已計 Madd）" : "短柱 Short Column", "超最大細長比 60b")}
+            ${badge(maxLoOk, isSlender ? (en ? "Slender Col. (Madd incl.)" : "細長柱（已計 Madd）") : (en ? "Short Column" : "短柱 Short Column"), en ? `Exceeds ${maxLoLimLabel} Limit` : `超最大細長比 ${maxLoLimLabel}`)}
           </div>
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs mb-3">
             <div class="bg-slate-50 rounded-lg p-2.5"><div class="text-slate-500">強軸 lex/h (β=${betaX})</div><div class="font-mono font-bold ${isSlenderX ? "text-amber-700" : "text-emerald-700"} text-sm">${num(slendX, 1)} (${isSlenderX ? "細長" : "短"})</div></div>
@@ -14360,7 +14479,7 @@ window.RC_CALCULATORS = (function () {
                     : (!minRhoOk
                       ? (en ? "Below Min Steel (0.8% / 4 bars)" : "低於最小配筋 (0.8% / 4 枝)")
                       : (!maxLoOk
-                        ? (en ? "Exceeds 60b Limit" : "超最大細長比 60b")
+                        ? (en ? `Exceeds ${maxLoLimLabel} Limit` : `超最大細長比 ${maxLoLimLabel}`)
                         : (en ? `Exceeds ${maxRho}% Max Limit` : `配筋超 ${maxRho}% 上限`)))))
             )}
           </div>
@@ -14441,38 +14560,41 @@ window.RC_CALCULATORS = (function () {
 
   // ==================== 4. WALL CALCULATOR (HA Manual Sec. 7.0) ====================
   function renderWallCalculator(mountEl) {
+    const en = currentLang === "en";
+    const L = (zh, enTxt) => (en ? enTxt : zh);
     setHtml(mountEl, `
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div class="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 shadow-2xs space-y-4">
           <div class="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
             <div>
-              <h3 class="text-sm font-extrabold text-slate-900">剪力牆／承重牆參數</h3>
-              <p class="text-[11px] text-slate-500">依據 CoP 2013 Cl. 6.2.2 / 9.6 / 9.9.3 &amp; HA Manual Sec. 7.0</p>
+              <h3 class="text-sm font-extrabold text-slate-900">${L("剪力牆／承重牆參數", "Shear Wall / Bearing Wall Parameters")}</h3>
+              <p class="text-[11px] text-slate-500">${L("依據 CoP 2013 Cl. 6.2.2 / 9.6 / 9.9.3 &amp; HA Manual Sec. 7.0", "Based on CoP 2013 Cl. 6.2.2 / 9.6 / 9.9.3 &amp; HA Manual Sec. 7.0")}</p>
             </div>
             <button id="wallPresetBtn" type="button" class="px-2.5 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-[11px] font-bold transition shrink-0">
-              載入 HA 例題 7.1
+              ${L("載入 HA 例題 7.1", "Load HA Ex. 7.1")}
             </button>
           </div>
 
           <div class="grid grid-cols-2 gap-3 text-xs">
-            <label class="block"><span class="text-slate-600 font-medium">牆厚 h (mm)</span>
-              <input id="w_h" type="number" value="300" min="150" step="25" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50"/>
+            <div class="col-span-2 text-[11px] font-extrabold text-slate-700">${L("📐 牆身尺寸與材料（Geometry &amp; Materials）", "📐 Wall Geometry &amp; Materials")}</div>
+            <label class="block"><span class="text-slate-600 font-medium">${L("牆厚 Thickness h (mm)", "Wall Thickness h (mm)")}</span>
+              <input id="w_h" type="number" value="300" min="150" step="25" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">牆平面長 Lw (mm)</span>
-              <input id="w_Lw" type="number" value="3000" min="600" step="100" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50"/>
+            <label class="block"><span class="text-slate-600 font-medium">${L("牆平面長 Length Lw (mm)", "Wall Length Lw (mm)")}</span>
+              <input id="w_Lw" type="number" value="3000" min="600" step="100" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">樓層淨高 lo (m)</span>
-              <input id="w_lo" type="number" value="3.5" min="1.5" step="0.25" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50"/>
+            <label class="block"><span class="text-slate-600 font-medium">${L("樓層淨高 Clear Height lo (m)", "Storey Clear Height lo (m)")}</span>
+              <input id="w_lo" type="number" value="3.5" min="1.5" step="0.25" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">牆總高度 Htotal (m)</span>
-              <input id="w_Htot" type="number" value="45" min="3" step="3" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50"/>
+            <label class="block"><span class="text-slate-600 font-medium">${L("牆總高度 Total Height H (m)", "Total Wall Height H (m)")}</span>
+              <input id="w_Htot" type="number" value="45" min="3" step="3" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">混凝土等級 fcu</span>
+            <label class="block"><span class="text-slate-600 font-medium">${L("混凝土等級 Concrete (fcu)", "Concrete Grade (fcu)")}</span>
               <select id="w_fcu" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50">
                 ${[30, 35, 40, 45, 50, 60, 70, 80].map(g => `<option value="${g}" ${g === 45 ? "selected" : ""}>C${g}</option>`).join("")}
               </select>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">豎筋直徑 φv / 保護層</span>
+            <label class="block"><span class="text-slate-600 font-medium">${L("豎筋直徑 φv / 保護層 (mm)", "Vert. Bar φv / Cover (mm)")}</span>
               <div class="flex gap-1.5 mt-1">
                 <select id="w_dia" class="w-1/2 rounded-lg border border-slate-200 px-1.5 py-1.5 bg-slate-50">
                   ${[12, 16, 20, 25, 32, 40].map(d => `<option value="${d}" ${d === 32 ? "selected" : ""}>T${d}</option>`).join("")}
@@ -14480,27 +14602,34 @@ window.RC_CALCULATORS = (function () {
                 <input id="w_cov" type="number" value="35" min="20" step="5" class="w-1/2 rounded-lg border border-slate-200 px-2 py-1.5 bg-slate-50"/>
               </div>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">支承條件</span>
+            <label class="col-span-2 block"><span class="text-slate-600 font-medium">${L("側移支承條件 Bracing", "Bracing Condition")}</span>
               <select id="w_braced" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50">
-                <option value="1" selected>Braced 有支承牆 (β=0.75)</option>
-                <option value="0">Unbraced 無支承牆 (β=1.50)</option>
+                <option value="1" selected>${L("Braced 有支承牆 (β=0.75)", "Braced Wall (β=0.75)")}</option>
+                <option value="0">${L("Unbraced 無支承牆 (β=1.50)", "Unbraced Wall (β=1.50)")}</option>
               </select>
             </label>
-            <label class="block"><span class="text-slate-600 font-medium">設計軸力 P (kN)</span>
-              <input id="w_P" type="number" value="27000" min="0" step="500" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50"/>
-            </label>
-            <label class="block"><span class="text-slate-600 font-medium">平面內彎矩 Mx (kNm)</span>
-              <input id="w_Mx" type="number" value="4500" min="0" step="100" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50"/>
-            </label>
-            <label class="block"><span class="text-slate-600 font-medium">平面外總彎矩 My (kNm)</span>
-              <input id="w_My" type="number" value="300" min="0" step="20" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50"/>
-            </label>
+
+            <div class="col-span-2 p-3 rounded-xl bg-blue-50/50 border border-blue-200/80 space-y-2">
+              <div class="text-[11px] font-extrabold text-blue-900">${L("⚖️ 設計內力 — 極限狀態 ULS（Design Forces）", "⚖️ Ultimate Design Forces (ULS)")}</div>
+              <div class="grid grid-cols-3 gap-2">
+                <label class="block"><span class="text-slate-700 font-semibold">${L("軸力 Axial P (kN)", "Axial P (kN)")}</span>
+                  <input id="w_P" type="number" value="27000" min="0" step="500" class="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 bg-white font-mono"/>
+                </label>
+                <label class="block"><span class="text-slate-700 font-semibold">${L("面內彎矩 Mx (kNm)", "In-Plane Mx")}</span>
+                  <input id="w_Mx" type="number" value="4500" min="0" step="100" class="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 bg-white font-mono"/>
+                </label>
+                <label class="block"><span class="text-slate-700 font-semibold">${L("面外彎矩 My (kNm)", "Out-Plane My")}</span>
+                  <input id="w_My" type="number" value="300" min="0" step="20" class="mt-1 w-full rounded-lg border border-slate-200 px-2 py-1.5 bg-white font-mono"/>
+                </label>
+              </div>
+            </div>
+
             <div class="col-span-2 pt-2 border-t border-slate-100">
               <label class="block">
-                <span class="font-bold text-indigo-800">${currentLang === "en" ? "Optional: Check Trial Vert. Spacing B.F. (mm) (0 = Auto)" : "選填：校核實配雙面豎筋間距 (mm)（填 0 = 自動選筋）"}</span>
+                <span class="font-bold text-indigo-800">${L("🔩 選填：校核實配雙面豎筋間距 (mm)（填 0 = 自動選筋）", "🔩 Optional: Check Trial Vert. Spacing B.F. (mm) (0 = Auto)")}</span>
                 <div class="flex items-center gap-2 mt-1">
                   <input id="w_prov_sp" type="number" value="0" min="0" step="25" class="w-1/2 rounded-lg border border-indigo-200 px-2.5 py-1.5 bg-indigo-50/40 focus:bg-white focus:border-indigo-500 outline-none"/>
-                  <span class="text-[11px] text-slate-500">${currentLang === "en" ? "e.g. 200 checks T32-200 B.F. on N-Mx" : "例：填 200 即校核 T32-200 (B.F.) 利用率"}</span>
+                  <span class="text-[11px] text-slate-500">${L("例：填 200 即校核雙面 T32-200 (B.F.)", "e.g. 200 checks T32-200 Both Faces (B.F.)")}</span>
                 </div>
               </label>
             </div>
@@ -14558,7 +14687,20 @@ window.RC_CALCULATORS = (function () {
       const AscTotal = rhoInPlane !== null ? (rhoInPlane / 100) * h * Lw : null;
       const AsVertPerFace = rhoInPlane !== null ? ((rhoInPlane / 100) * h * 1000) / 2 : 0;
       const maxVertSp = Math.min(3 * h, 400);
-      const vertBarAuto = suggestSpacing(AsVertPerFace, dia, maxVertSp, 75);
+      let vertBarAuto = suggestSpacing(AsVertPerFace, dia, maxVertSp, 75);
+      // If required steel is ≤ 4.0% but coarse 25mm spacing step pushed provided ρ > 4.0%, refine to 10mm / 5mm step
+      if (rhoInPlane !== null && rhoInPlane <= 4.0 + 1e-6 && ((2 * vertBarAuto.area) / (h * 1000)) * 100 > 4.0 + 1e-6) {
+        const aBarW = BAR_AREA[dia] || BAR_AREA[16];
+        const reqSw = (aBarW * 1000) / Math.max(1, AsVertPerFace);
+        for (const stepW of [10, 5]) {
+          const sRef = Math.max(75, Math.floor(Math.min(maxVertSp, reqSw) / stepW) * stepW);
+          const areaRef = (aBarW * 1000) / sRef;
+          if (areaRef >= AsVertPerFace - 1e-3 && ((2 * areaRef) / (h * 1000)) * 100 <= 4.0 + 1e-6) {
+            vertBarAuto = { label: `T${dia}-${sRef}`, spacing: sRef, area: areaRef, ok: true };
+            break;
+          }
+        }
+      }
       const provWallSp = Math.max(0, parseInt((document.getElementById("w_prov_sp") || {}).value || "0", 10) || 0);
       const vertBar = provWallSp > 0
         ? { label: `T${dia}-${provWallSp}`, spacing: provWallSp, area: (BAR_AREA[dia] * 1000) / provWallSp, ok: ((BAR_AREA[dia] * 1000) / provWallSp) >= AsVertPerFace - 1e-3 && provWallSp <= maxVertSp }
@@ -15026,18 +15168,20 @@ window.RC_CALCULATORS = (function () {
 
           <!-- Shear Force & Moment Transfer -->
           <div class="bg-blue-50/60 border border-blue-200 rounded-xl p-3 space-y-2.5 text-xs">
-            <div class="font-bold text-blue-900">${en ? "Design Shear Vt &amp; Effective Shear Veff (Cl. 6.1.5.6)" : "柱剪力 Vt 與有效剪力 Veff（Cl. 6.1.5.6）"}</div>
+            <div class="font-bold text-blue-900">${en ? "⚖️ Column Shear Vt &amp; Effective Shear Veff (Cl. 6.1.5.6)" : "⚖️ 柱傳入剪力 Vt 與有效衝切力 Veff（Cl. 6.1.5.6）"}</div>
             <div class="grid grid-cols-2 gap-2.5">
               <label class="block">
-                <span class="font-semibold text-slate-700">${en ? "Transferred Shear Vt (kN)" : "傳遞剪力 Vt (kN)"}</span>
+                <span class="font-semibold text-slate-700">${en ? "Column Shear Vt (kN)" : "柱傳入剪力 Vt (kN)"}</span>
+                <span class="block text-[10px] text-slate-400">${en ? "ULS total vertical shear into col." : "ULS 樓板傳至柱之總剪力"}</span>
                 <input id="p_Vt" type="number" value="840.6" min="1" max="50000" step="10" class="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 text-sm font-mono bg-white" />
               </label>
               <label class="block">
-                <span class="font-semibold text-slate-700">${en ? "Slab ULS Load n (kPa, deduct)" : "板面 ULS 均載 n (kPa，扣減用)"}</span>
+                <span class="font-semibold text-slate-700">${en ? "Slab ULS Area Load n (kPa)" : "樓板 ULS 面荷載 n (kPa)"}</span>
+                <span class="block text-[10px] text-slate-400">${en ? "1.4×Dead + 1.6×Live (deducted inside u)" : "1.4×Dead+1.6×Live（周界內扣減）"}</span>
                 <input id="p_nuls" type="number" value="18.68" min="0" max="500" step="0.5" class="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 text-sm font-mono bg-white" />
               </label>
               <label class="block col-span-2">
-                <span class="font-semibold text-slate-700">${en ? "Veff Magnification Method" : "Veff 放大係數計法"}</span>
+                <span class="font-semibold text-slate-700">${en ? "Veff Magnification Method" : "偏心彎矩放大係數（Veff 計法）"}</span>
                 <select id="p_veff_mode" class="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 text-xs bg-white">
                   <option value="simp_115">${en ? "Simplified: 1.15 Vt (Interior, braced equal spans)" : "簡化法：1.15 Vt（有支承內柱、相鄰跨相近）"}</option>
                   <option value="simp_125">${en ? "Simplified: 1.25 Vt (Corner / Edge parallel bending)" : "簡化法：1.25 Vt（角柱／邊柱平行自由邊受彎）"}</option>
@@ -15057,6 +15201,7 @@ window.RC_CALCULATORS = (function () {
                 <span>${en ? "EFM 30% Mt red. (Note 2)" : "等效框架法 0.7 Mt (註2)"}</span>
               </label>
             </div>
+            <div id="p_veff_preview" class="rounded-lg bg-white/90 border border-blue-200 px-2.5 py-1 text-[10.5px] font-mono text-blue-950"></div>
           </div>
 
           <!-- Opening & Shear Links -->
@@ -15183,6 +15328,12 @@ window.RC_CALCULATORS = (function () {
       }
 
       // Column face shear stress v0 (Eq. 6.42)
+      const pVeffPrev = document.getElementById("p_veff_preview");
+      if (pVeffPrev) {
+        pVeffPrev.innerHTML = en
+          ? `Effective Shear <strong>Veff = ${num(betaV, 2)} × ${num(Vt, 1)} = ${num(Veff, 1)} kN</strong> &nbsp;|&nbsp; Eff. Depth d = ${num(d, 0)} mm`
+          : `有效衝切力 <strong>Veff = ${num(betaV, 2)} × ${num(Vt, 1)} = ${num(Veff, 1)} kN</strong> &nbsp;|&nbsp; 有效高度 d = ${num(d, 0)} mm`;
+      }
       const v0 = (Veff * 1000) / (u0 * d);
       const v0Ok = v0 <= vmax;
 
@@ -15553,9 +15704,10 @@ window.RC_CALCULATORS = (function () {
       ? Math.min(p.bc, p.bw + 0.5 * p.hc)
       : Math.min(p.bw, p.bc + 0.5 * p.hc);
     const vjh = (Vjh * 1000) / (bj * p.hc);
+    const zMinRatio = 0.5 + Math.sqrt(Math.max(0, 0.25 - Kprime / 0.9));
     return {
       active: true, T1, T2, Vjh, bj, vjh,
-      z1: l1.z, z2: l2.z, K1: l1.K, K2: l2.K,
+      z1: l1.z, z2: l2.z, K1: l1.K, K2: l2.K, Kprime, zMinRatio,
       kWarn: (p.scenario === 1 && (l1.overK || (p.beamCount === 2 && l2.overK))) || (p.scenario === 2 && p.beamCount === 2 && l2.overK),
       formulaStr
     };
@@ -15738,37 +15890,37 @@ window.RC_CALCULATORS = (function () {
             </label>
             <div class="grid grid-cols-3 gap-2">
               <label class="block">
-                <span class="text-[11px] font-semibold text-slate-600">bwx (mm)</span>
+                <span class="text-[11px] font-semibold text-slate-600">${en ? "Beam Width bwx" : "梁寬 bwx (mm)"}</span>
                 <input id="j_bwx" type="number" value="500" min="150" max="2000" step="25" class="mt-0.5 w-full rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-mono bg-white" />
               </label>
               <label class="block">
-                <span class="text-[11px] font-semibold text-slate-600">hbx (mm)</span>
+                <span class="text-[11px] font-semibold text-slate-600">${en ? "Beam Depth hbx" : "梁高 hbx (mm)"}</span>
                 <input id="j_hbx" type="number" value="700" min="200" max="2500" step="25" class="mt-0.5 w-full rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-mono bg-white" />
               </label>
               <label class="block">
-                <span class="text-[11px] font-semibold text-slate-600">dx (mm)</span>
+                <span class="text-[11px] font-semibold text-slate-600">${en ? "Eff. Depth dx" : "有效高 dx (mm)"}</span>
                 <input id="j_dx" type="number" value="630" min="150" max="2400" step="10" class="mt-0.5 w-full rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-mono bg-white" />
               </label>
             </div>
             <div class="grid grid-cols-3 gap-2">
               <label id="j_mx1_wrap" class="block">
-                <span class="text-[11px] font-semibold text-slate-600">Mx1 (kNm)</span>
+                <span class="text-[11px] font-semibold text-slate-600">${en ? "Moment Mx1 (kNm)" : "主側彎矩 Mx1"}</span>
                 <input id="j_mx1" type="number" value="752" min="0" max="20000" step="10" class="mt-0.5 w-full rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-mono bg-white" />
               </label>
               <label id="j_asx1_wrap" class="block hidden">
-                <span class="text-[11px] font-semibold text-slate-600">As,x1 (mm²)</span>
+                <span class="text-[11px] font-semibold text-slate-600">${en ? "Top Steel As,x1" : "受拉筋 As,x1 (mm²)"}</span>
                 <input id="j_asx1" type="number" value="3318" min="0" max="30000" step="50" class="mt-0.5 w-full rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-mono bg-white" />
               </label>
               <label id="j_mx2_wrap" class="block">
-                <span class="text-[11px] font-semibold text-slate-600">Mx2 (kNm)</span>
+                <span class="text-[11px] font-semibold text-slate-600">${en ? "Opp. Mx2 (kNm)" : "對側彎矩 Mx2"}</span>
                 <input id="j_mx2" type="number" value="200" min="0" max="20000" step="10" class="mt-0.5 w-full rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-mono bg-white" />
               </label>
               <label id="j_asx2_wrap" class="block hidden">
-                <span class="text-[11px] font-semibold text-slate-600">As,x2 (mm²)</span>
+                <span class="text-[11px] font-semibold text-slate-600">${en ? "Opp. Steel As,x2" : "對側筋 As,x2 (mm²)"}</span>
                 <input id="j_asx2" type="number" value="2099" min="0" max="30000" step="50" class="mt-0.5 w-full rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-mono bg-white" />
               </label>
               <label class="block">
-                <span class="text-[11px] font-semibold text-slate-600">Vcol,x (kN)</span>
+                <span class="text-[11px] font-semibold text-slate-600">${en ? "Col Shear Vcol,x" : "柱剪力 Vcol,x (kN)"}</span>
                 <input id="j_vcolx" type="number" value="0" min="0" max="20000" step="10" class="mt-0.5 w-full rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-mono bg-white" />
               </label>
             </div>
@@ -15787,37 +15939,37 @@ window.RC_CALCULATORS = (function () {
             </label>
             <div class="grid grid-cols-3 gap-2">
               <label class="block">
-                <span class="text-[11px] font-semibold text-slate-600">bwy (mm)</span>
+                <span class="text-[11px] font-semibold text-slate-600">${en ? "Beam Width bwy" : "梁寬 bwy (mm)"}</span>
                 <input id="j_bwy" type="number" value="500" min="150" max="2000" step="25" class="mt-0.5 w-full rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-mono bg-white" />
               </label>
               <label class="block">
-                <span class="text-[11px] font-semibold text-slate-600">hby (mm)</span>
+                <span class="text-[11px] font-semibold text-slate-600">${en ? "Beam Depth hby" : "梁高 hby (mm)"}</span>
                 <input id="j_hby" type="number" value="700" min="200" max="2500" step="25" class="mt-0.5 w-full rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-mono bg-white" />
               </label>
               <label class="block">
-                <span class="text-[11px] font-semibold text-slate-600">dy (mm)</span>
+                <span class="text-[11px] font-semibold text-slate-600">${en ? "Eff. Depth dy" : "有效高 dy (mm)"}</span>
                 <input id="j_dy" type="number" value="630" min="150" max="2400" step="10" class="mt-0.5 w-full rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-mono bg-white" />
               </label>
             </div>
             <div class="grid grid-cols-3 gap-2">
               <label id="j_my1_wrap" class="block">
-                <span class="text-[11px] font-semibold text-slate-600">My1 (kNm)</span>
+                <span class="text-[11px] font-semibold text-slate-600">${en ? "Moment My1 (kNm)" : "主側彎矩 My1"}</span>
                 <input id="j_my1" type="number" value="870" min="0" max="20000" step="10" class="mt-0.5 w-full rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-mono bg-white" />
               </label>
               <label id="j_asy1_wrap" class="block hidden">
-                <span class="text-[11px] font-semibold text-slate-600">As,y1 (mm²)</span>
+                <span class="text-[11px] font-semibold text-slate-600">${en ? "Top Steel As,y1" : "受拉筋 As,y1 (mm²)"}</span>
                 <input id="j_asy1" type="number" value="3770" min="0" max="30000" step="50" class="mt-0.5 w-full rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-mono bg-white" />
               </label>
               <label id="j_my2_wrap" class="block">
-                <span class="text-[11px] font-semibold text-slate-600">My2 (kNm)</span>
+                <span class="text-[11px] font-semibold text-slate-600">${en ? "Opp. My2 (kNm)" : "對側彎矩 My2"}</span>
                 <input id="j_my2" type="number" value="180" min="0" max="20000" step="10" class="mt-0.5 w-full rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-mono bg-white" />
               </label>
               <label id="j_asy2_wrap" class="block hidden">
-                <span class="text-[11px] font-semibold text-slate-600">As,y2 (mm²)</span>
+                <span class="text-[11px] font-semibold text-slate-600">${en ? "Opp. Steel As,y2" : "對側筋 As,y2 (mm²)"}</span>
                 <input id="j_asy2" type="number" value="2099" min="0" max="30000" step="50" class="mt-0.5 w-full rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-mono bg-white" />
               </label>
               <label class="block">
-                <span class="text-[11px] font-semibold text-slate-600">Vcol,y (kN)</span>
+                <span class="text-[11px] font-semibold text-slate-600">${en ? "Col Shear Vcol,y" : "柱剪力 Vcol,y (kN)"}</span>
                 <input id="j_vcoly" type="number" value="0" min="0" max="20000" step="10" class="mt-0.5 w-full rounded-lg border border-slate-300 px-1.5 py-1 text-xs font-mono bg-white" />
               </label>
             </div>
@@ -16100,7 +16252,7 @@ window.RC_CALCULATORS = (function () {
               &nbsp;|&nbsp;
               Eq. 6.73: Ajv = ${num(r.AjvRaw, 0)} mm² → ${r.AjvReq > 0 ? `<strong class="text-amber-800">${num(r.AjvReq, 0)} mm²</strong>` : (en ? "<strong>0 mm²</strong> (No extra vertical bars req.)" : "<strong>0 mm²</strong>（無需額外豎向抗剪筋）")}
             </div>
-            ${res.kWarn ? `<div class="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1">${en ? "⚠ Note: Beam K > 0.156; z capped at 0.775d (doubly-reinforced beam section)." : "⚠ 提示：梁彎矩 K > 0.156（雙筋截面），內力臂 z 已按 0.775d 計算。"}</div>` : ""}
+            ${res.kWarn ? `<div class="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1">${en ? `⚠ Note: Beam K > K' (${num(res.Kprime, 3)}); z capped at ${num(res.zMinRatio, 3)}d (doubly-reinforced beam section).` : `⚠ 提示：梁彎矩 K > K'（${num(res.Kprime, 3)}，雙筋截面），內力臂 z 已按 ${num(res.zMinRatio, 3)}d 計算。`}</div>` : ""}
           </div>
         `;
       };
@@ -17842,13 +17994,13 @@ window.HKIE_AI_ASSISTANT = (function () {
     },
     {
       id: "q_defl_l500", cat: "sls", diff: "basic", clause: "7.3.1", calc: "slab",
-      qZh: "依 CoP 2013 Cl. 7.3.1.2，為了避免「隔間牆（Partitions）及脆性飾面」開裂，**完工後（施工間隔牆後）新增撓度**的限值為何？",
-      qEn: "Per CoP 2013 Cl. 7.3.1.2, to avoid damage to partitions and brittle finishes, what is the limit on deflection occurring AFTER construction of partitions?",
-      optsZh: ["span / 250", "span / 350 或 25 mm 取小值", "span / 500 或 20 mm 取小值", "span / 1000"],
-      optsEn: ["span / 250", "min(span / 350, 25 mm)", "min(span / 500, 20 mm)", "span / 1000"],
+      qZh: "依 CoP 2013 Cl. 7.3.1，為了避免「隔間牆（Partitions）及脆性飾面」開裂，**完工後（施工間隔牆後）在準永久荷載下的新增撓度**一般限值為何？",
+      qEn: "Per CoP 2013 Cl. 7.3.1, to avoid damage to partitions and brittle finishes, what is the normal limit on deflection occurring AFTER construction under quasi-permanent loads?",
+      optsZh: ["span / 250", "span / 350", "span / 500", "span / 1000"],
+      optsEn: ["span / 250", "span / 350", "span / 500", "span / 1000"],
       ans: 2,
-      expZh: "依 **Cl. 7.3.1.2**：總長期撓度不超過 **span / 250**（外觀），而間隔牆施工後產生的新增撓度須控制於 **min(span / 500, 20 mm)**（若無脆性隔牆則為 min(span/350, 20 mm)）。",
-      expEn: "Per **Cl. 7.3.1.2**: Total long-term deflection ≤ **span / 250**; post-construction deflection affecting partitions/brittle finishes ≤ **min(span / 500, 20 mm)**."
+      expZh: "依 **CoP 2013 Cl. 7.3.1**：外觀總長期撓度不超過 **span / 250**（準永久荷載），而完工後可能影響脆性隔間牆／飾面之新增撓度限值一般為 **span / 500**（注意：舊 BS 8110 的 20 mm 附加硬上限已不在 CoP 2013 Cl. 7.3.1 條文內）。",
+      expEn: "Per **CoP 2013 Cl. 7.3.1**: Total appearance sag under quasi-permanent loads ≤ **span / 250**, and post-construction deflection that could damage partitions/finishes ≤ **span / 500** (note: unlike legacy BS 8110, CoP 2013 Cl. 7.3.1 omits the 20 mm cap)."
     },
     {
       id: "q_hsc_vc80", cat: "beam", diff: "trap", clause: "6.1.2.5", calc: "beam",
