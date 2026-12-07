@@ -18533,13 +18533,14 @@ window.HKIE_AI_ASSISTANT = (function () {
           ok: true,
           configured: !!data.configured,
           provider: data.provider || "none",
+          label: data.label || "Cloud AI",
           model: data.model || null
         };
       } else {
-        serverStatus = { checked: true, ok: false, configured: false, provider: "none", model: null };
+        serverStatus = { checked: true, ok: false, configured: false, provider: "none", label: "Offline", model: null };
       }
     } catch (e) {
-      serverStatus = { checked: true, ok: false, configured: false, provider: "none", model: null };
+      serverStatus = { checked: true, ok: false, configured: false, provider: "none", label: "Offline", model: null };
     }
     updateHeaderStatusUI();
   }
@@ -18567,8 +18568,51 @@ window.HKIE_AI_ASSISTANT = (function () {
     ].filter(Boolean).join("\n");
   }
 
-  async function callDirectGemini(apiKey, historyMsgs, mode, ragContext, calcContext) {
+  async function callDirectByok(apiKey, historyMsgs, mode, ragContext, calcContext) {
     const sysText = buildLocalSystemPrompt(mode, ragContext, calcContext);
+    // Auto-detect Hong Kong friendly providers by key prefix!
+    // sk-or-... -> OpenRouter Free | gsk_... -> Groq Free | AIza... -> Gemini | sk-... -> DeepSeek
+    const isOpenRouter = apiKey.startsWith("sk-or-");
+    const isGroq = apiKey.startsWith("gsk_");
+    const isGemini = apiKey.startsWith("AIza");
+
+    if (!isGemini) {
+      const baseUrl = isOpenRouter
+        ? "https://openrouter.ai/api/v1"
+        : (isGroq ? "https://api.groq.com/openai/v1" : "https://api.deepseek.com/v1");
+      const model = isOpenRouter
+        ? "openrouter/free"
+        : (isGroq ? "llama-3.3-70b-versatile" : "deepseek-chat");
+      const label = isOpenRouter ? "OpenRouter AI" : (isGroq ? "Groq AI" : "DeepSeek AI");
+      const headers = {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${apiKey}`
+      };
+      if (isOpenRouter) {
+        headers["X-Title"] = "Hong Kong Concrete Code 2013 Website";
+      }
+      const resp = await fetch(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model,
+          temperature: 0.3,
+          max_tokens: 1400,
+          messages: [
+            { role: "system", content: sysText },
+            ...historyMsgs.slice(-8).map(m => ({ role: m.role === "assistant" ? "assistant" : "user", content: String(m.text || "").slice(0, 3500) }))
+          ]
+        })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error((data && data.error && data.error.message) || `${label} HTTP ${resp.status}`);
+      const text = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content
+        ? data.choices[0].message.content.trim()
+        : "";
+      if (!text) throw new Error(`Empty ${label} response`);
+      return { reply: text, source: label };
+    }
+
     const contents = historyMsgs.slice(-8).map(m => ({
       role: m.role === "assistant" ? "model" : "user",
       parts: [{ text: String(m.text || "").slice(0, 3500) }]
@@ -18616,7 +18660,7 @@ window.HKIE_AI_ASSISTANT = (function () {
     if (!resp.ok || !data.ok || !data.reply) {
       throw new Error(data.error || `HTTP ${resp.status}`);
     }
-    return { reply: data.reply, source: `${data.provider === "openai" ? "OpenAI" : "Gemini"} AI` };
+    return { reply: data.reply, source: data.label || "Cloud AI" };
   }
 
   // ==================== 7. MARKDOWN + KATEX + AUTO-CLAUSE-CITATION RENDERER ====================
@@ -18753,7 +18797,7 @@ window.HKIE_AI_ASSISTANT = (function () {
 
     try {
       if (engineMode === "byok") {
-        const res = await callDirectGemini(localGeminiKey, messages, effectiveMode, ragContext, calcContext);
+        const res = await callDirectByok(localGeminiKey, messages, effectiveMode, ragContext, calcContext);
         const cites = extractClausesFromText(res.reply);
         messages.push({
           id: nextMsgId++,
@@ -18841,11 +18885,13 @@ window.HKIE_AI_ASSISTANT = (function () {
     if (!badge) return;
     const mode = getActiveEngineMode();
     if (mode === "vercel") {
+      const provLbl = serverStatus.label || "Cloud AI";
       badge.className = "px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-400/20 text-emerald-100 border border-emerald-300/40";
-      badge.textContent = L("✨ Gemini AI 連線", "✨ Cloud AI Live");
+      badge.textContent = L(`✨ ${provLbl} 連線`, `✨ ${provLbl} Live`);
     } else if (mode === "byok") {
+      const kLbl = localGeminiKey.startsWith("sk-or-") ? "OpenRouter" : (localGeminiKey.startsWith("gsk_") ? "Groq" : (localGeminiKey.startsWith("AIza") ? "Gemini" : "DeepSeek"));
       badge.className = "px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-400/20 text-sky-100 border border-sky-300/40";
-      badge.textContent = L("🔑 自訂 Gemini Key", "🔑 Custom Gemini Key");
+      badge.textContent = L(`🔑 自訂 ${kLbl} Key`, `🔑 Custom ${kLbl} Key`);
     } else {
       badge.className = "px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-400/20 text-amber-100 border border-amber-300/40";
       badge.textContent = L("⚡ 本地智能引擎", "⚡ Offline Smart RAG");
@@ -18907,22 +18953,22 @@ window.HKIE_AI_ASSISTANT = (function () {
         <div class="p-2.5 rounded-lg bg-white border border-slate-200 text-[11px] text-slate-600 space-y-1">
           <div><strong>${L("目前模式：", "Active Engine:")}</strong> ${
             mode === "vercel"
-              ? L("✨ Vercel 後端代理（全站公開免填 Key — Gemini / OpenAI RAG）", "✨ Vercel Serverless Proxy (Public Zero-Config Cloud AI + RAG)")
+              ? L(`✨ Vercel 後端代理（全站公開免填 Key — ${escHtml(serverStatus.label || "Cloud AI")} + RAG）`, `✨ Vercel Serverless Proxy (Public Zero-Config ${escHtml(serverStatus.label || "Cloud AI")} + RAG)`)
               : (mode === "byok"
-                  ? L("🔑 瀏覽器自訂 Gemini API Key（直連 Gemini + 本地 RAG）", "🔑 Browser Custom Gemini API Key (Direct Gemini + Local RAG)")
+                  ? L("🔑 瀏覽器自訂 API Key（支援 OpenRouter / Groq / DeepSeek / Gemini）", "🔑 Browser Custom API Key (OpenRouter / Groq / DeepSeek / Gemini)")
                   : L("⚡ 本地智能引擎（免 API Key、離線 100% 可用：643 條文 + HKIE 手冊 + 26 題庫）", "⚡ Offline Smart Engine (No API Key required: 643 clauses + HKIE Handbook + 26-Q Quiz)"))
           }</div>
           <div class="text-[10.5px] text-slate-500">
             ${L(
-              "部署至 Vercel 時，只要上傳 <code>api/chat.js</code> 並於 Vercel Environment Variables 填入 <code>GEMINI_API_KEY</code>，所有訪客無需設定即可使用真正 AI。",
-              "On Vercel, deploy <code>api/chat.js</code> and set <code>GEMINI_API_KEY</code> in Vercel Environment Variables so all visitors get live AI with zero setup."
+              "香港免 VPN 免費申請：於 Vercel Environment Variables 填入 <code>OPENROUTER_API_KEY</code>（OpenRouter 免費）或 <code>GROQ_API_KEY</code>（Groq 免費），亦支援 <code>DEEPSEEK_API_KEY</code>／<code>GEMINI_API_KEY</code>。",
+              "HK-accessible free options: set <code>OPENROUTER_API_KEY</code> or <code>GROQ_API_KEY</code> in Vercel Environment Variables (also supports <code>DEEPSEEK_API_KEY</code> / <code>GEMINI_API_KEY</code>)."
             )}
           </div>
         </div>
         <div class="space-y-1">
-          <label class="block text-[11px] font-bold text-slate-700">${L("選配：本機測試用 Gemini API Key（僅存於本瀏覽器）", "Optional: Local Gemini API Key (stored only in this browser)")}</label>
+          <label class="block text-[11px] font-bold text-slate-700">${L("選配：本機測試 API Key（支援 OpenRouter sk-or- / Groq gsk_ / DeepSeek / Gemini）", "Optional: Local API Key (OpenRouter sk-or- / Groq gsk_ / DeepSeek / Gemini)")}</label>
           <div class="flex gap-1.5">
-            <input id="aiLocalKeyInput" type="password" value="${escHtml(localGeminiKey)}" placeholder="AIza..."
+            <input id="aiLocalKeyInput" type="password" value="${escHtml(localGeminiKey)}" placeholder="sk-or-... / gsk_... / AIza..."
               class="flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-blue-500"/>
             <button type="button" id="aiSaveKeyBtn" class="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-[11px]">${L("儲存", "Save")}</button>
             ${localGeminiKey ? `<button type="button" id="aiClearKeyBtn" class="px-2 py-1.5 rounded-lg bg-slate-200 hover:bg-red-100 hover:text-red-700 text-slate-700 font-bold text-[11px]">${L("清除", "Clear")}</button>` : ""}
