@@ -1,12 +1,21 @@
 /**
  * Vercel Serverless Function: /api/chat
- * Hybrid AI Proxy for Hong Kong Concrete Code 2013 Website
+ * Hybrid Multi-Provider AI Proxy for Hong Kong Concrete Code 2013 Website
  *
- * Environment Variables (set in Vercel Dashboard -> Settings -> Environment Variables):
- *   GEMINI_API_KEY   - Recommended (free tier available at https://aistudio.google.com/apikey)
- *   GEMINI_MODEL     - Optional (default: gemini-2.5-flash)
- *   OPENAI_API_KEY   - Optional alternative if you prefer OpenAI
- *   OPENAI_MODEL     - Optional (default: gpt-4o-mini)
+ * Supported Environment Variables in Vercel (set ANY ONE of these):
+ *   OPENROUTER_API_KEY - Recommended for Hong Kong! Free tier, no credit card (https://openrouter.ai/keys)
+ *   GROQ_API_KEY       - Recommended for Hong Kong! Ultra-fast free tier, no credit card (https://console.groq.com/keys)
+ *   DEEPSEEK_API_KEY   - Hong Kong accessible, excellent Traditional Chinese (https://platform.deepseek.com)
+ *   GEMINI_API_KEY     - Google Gemini API (for supported regions)
+ *   OPENAI_API_KEY     - OpenAI API (or custom OpenAI-compatible via OPENAI_BASE_URL)
+ *
+ * Optional Model Overrides:
+ *   OPENROUTER_MODEL   (default: openrouter/free)
+ *   GROQ_MODEL         (default: llama-3.3-70b-versatile)
+ *   DEEPSEEK_MODEL     (default: deepseek-chat)
+ *   GEMINI_MODEL       (default: gemini-2.5-flash)
+ *   OPENAI_MODEL       (default: gpt-4o-mini)
+ *   OPENAI_BASE_URL    (default: https://api.openai.com/v1)
  *
  * Zero external npm dependencies (uses native Node.js 18+ fetch).
  */
@@ -20,7 +29,6 @@ function checkRateLimit(ip) {
   const entry = ipBuckets.get(ip);
   if (!entry || now > entry.resetAt) {
     ipBuckets.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
-    // Prevent unbounded memory growth on warm lambdas
     if (ipBuckets.size > 1000) {
       for (const [k, v] of ipBuckets.entries()) {
         if (now > v.resetAt) ipBuckets.delete(k);
@@ -38,6 +46,61 @@ function setCorsHeaders(res) {
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
   res.setHeader("Cache-Control", "no-store");
+}
+
+function resolveProvider() {
+  const openrouterKey = (process.env.OPENROUTER_API_KEY || "").trim();
+  const groqKey = (process.env.GROQ_API_KEY || "").trim();
+  const deepseekKey = (process.env.DEEPSEEK_API_KEY || "").trim();
+  const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
+  const openaiKey = (process.env.OPENAI_API_KEY || "").trim();
+
+  if (openrouterKey) {
+    return {
+      provider: "openrouter",
+      label: "OpenRouter AI",
+      apiKey: openrouterKey,
+      model: (process.env.OPENROUTER_MODEL || "openrouter/free").trim(),
+      baseUrl: "https://openrouter.ai/api/v1"
+    };
+  }
+  if (groqKey) {
+    return {
+      provider: "groq",
+      label: "Groq AI",
+      apiKey: groqKey,
+      model: (process.env.GROQ_MODEL || "llama-3.3-70b-versatile").trim(),
+      baseUrl: "https://api.groq.com/openai/v1"
+    };
+  }
+  if (deepseekKey) {
+    return {
+      provider: "deepseek",
+      label: "DeepSeek AI",
+      apiKey: deepseekKey,
+      model: (process.env.DEEPSEEK_MODEL || "deepseek-chat").trim(),
+      baseUrl: "https://api.deepseek.com/v1"
+    };
+  }
+  if (geminiKey) {
+    return {
+      provider: "gemini",
+      label: "Gemini AI",
+      apiKey: geminiKey,
+      model: (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim(),
+      baseUrl: ""
+    };
+  }
+  if (openaiKey) {
+    return {
+      provider: "openai",
+      label: "OpenAI",
+      apiKey: openaiKey,
+      model: (process.env.OPENAI_MODEL || "gpt-4o-mini").trim(),
+      baseUrl: (process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").trim().replace(/\/+$/, "")
+    };
+  }
+  return { provider: "none", label: "Offline", apiKey: "", model: null, baseUrl: "" };
 }
 
 function buildSystemInstruction(lang, mode, ragContext, calcContext) {
@@ -82,10 +145,7 @@ async function callGemini(apiKey, model, systemText, messages) {
   const body = {
     system_instruction: { parts: [{ text: systemText }] },
     contents,
-    generationConfig: {
-      temperature: 0.3,
-      maxOutputTokens: 1400
-    }
+    generationConfig: { temperature: 0.3, maxOutputTokens: 1400 }
   };
 
   const modelsToTry = [model, "gemini-2.5-flash", "gemini-2.0-flash"].filter((v, i, a) => v && a.indexOf(v) === i);
@@ -103,20 +163,28 @@ async function callGemini(apiKey, model, systemText, messages) {
       const text = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts
         ? data.candidates[0].content.parts.map(p => p.text || "").join("").trim()
         : "";
-      if (text) return { reply: text, model: mName, provider: "gemini" };
+      if (text) return { reply: text, model: mName, provider: "gemini", label: "Gemini AI" };
       lastErr = "Empty Gemini response";
     } else {
       lastErr = (data && data.error && data.error.message) ? data.error.message : `HTTP ${resp.status}`;
-      // Stop retrying on auth / quota errors
       if (resp.status === 401 || resp.status === 403 || resp.status === 429) break;
     }
   }
   throw new Error(lastErr);
 }
 
-async function callOpenAI(apiKey, model, systemText, messages) {
+async function callOpenAICompat(cfg, systemText, messages) {
+  const headers = {
+    "Content-Type": "application/json",
+    "Authorization": `Bearer ${cfg.apiKey}`
+  };
+  if (cfg.provider === "openrouter") {
+    headers["HTTP-Referer"] = "https://hkiestructuralexamhubrcbeamdesignco.vercel.app";
+    headers["X-Title"] = "Hong Kong Concrete Code 2013 Website";
+  }
+
   const payload = {
-    model: model || "gpt-4o-mini",
+    model: cfg.model,
     temperature: 0.3,
     max_tokens: 1400,
     messages: [
@@ -127,23 +195,22 @@ async function callOpenAI(apiKey, model, systemText, messages) {
       }))
     ]
   };
-  const resp = await fetch("https://api.openai.com/v1/chat/completions", {
+
+  const resp = await fetch(`${cfg.baseUrl}/chat/completions`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": `Bearer ${apiKey}`
-    },
+    headers,
     body: JSON.stringify(payload)
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error((data && data.error && data.error.message) || `OpenAI HTTP ${resp.status}`);
+    const errMsg = (data && data.error && (data.error.message || JSON.stringify(data.error))) || `${cfg.label} HTTP ${resp.status}`;
+    throw new Error(errMsg);
   }
   const text = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content
     ? data.choices[0].message.content.trim()
     : "";
-  if (!text) throw new Error("Empty OpenAI response");
-  return { reply: text, model: payload.model, provider: "openai" };
+  if (!text) throw new Error(`Empty ${cfg.label} response`);
+  return { reply: text, model: data.model || cfg.model, provider: cfg.provider, label: cfg.label };
 }
 
 module.exports = async function handler(req, res) {
@@ -153,18 +220,15 @@ module.exports = async function handler(req, res) {
     return res.status(200).end();
   }
 
-  const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
-  const openaiKey = (process.env.OPENAI_API_KEY || "").trim();
-  const provider = geminiKey ? "gemini" : (openaiKey ? "openai" : "none");
+  const cfg = resolveProvider();
 
   if (req.method === "GET") {
     return res.status(200).json({
       ok: true,
-      configured: provider !== "none",
-      provider,
-      model: provider === "gemini"
-        ? (process.env.GEMINI_MODEL || "gemini-2.5-flash")
-        : (provider === "openai" ? (process.env.OPENAI_MODEL || "gpt-4o-mini") : null)
+      configured: cfg.provider !== "none",
+      provider: cfg.provider,
+      label: cfg.label,
+      model: cfg.model
     });
   }
 
@@ -172,11 +236,11 @@ module.exports = async function handler(req, res) {
     return res.status(405).json({ ok: false, error: "Method not allowed" });
   }
 
-  if (provider === "none") {
+  if (cfg.provider === "none") {
     return res.status(503).json({
       ok: false,
       configured: false,
-      error: "No GEMINI_API_KEY or OPENAI_API_KEY configured on Vercel."
+      error: "No AI API key configured on Vercel (set OPENROUTER_API_KEY, GROQ_API_KEY, DEEPSEEK_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY)."
     });
   }
 
@@ -208,14 +272,15 @@ module.exports = async function handler(req, res) {
   const systemText = buildSystemInstruction(lang, mode, body.ragContext || "", body.calcContext || "");
 
   try {
-    const result = provider === "gemini"
-      ? await callGemini(geminiKey, process.env.GEMINI_MODEL || "gemini-2.5-flash", systemText, messages)
-      : await callOpenAI(openaiKey, process.env.OPENAI_MODEL || "gpt-4o-mini", systemText, messages);
+    const result = cfg.provider === "gemini"
+      ? await callGemini(cfg.apiKey, cfg.model, systemText, messages)
+      : await callOpenAICompat(cfg, systemText, messages);
 
     return res.status(200).json({
       ok: true,
       reply: result.reply,
       provider: result.provider,
+      label: result.label,
       model: result.model
     });
   } catch (err) {
