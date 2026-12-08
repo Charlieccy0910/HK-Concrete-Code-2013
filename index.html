@@ -8246,29 +8246,168 @@ window.RC_CALCULATORS = (function () {
     };
   }
 
-  function renderBeamDiagramsSvg(sys, spans, analysis, swPerM, sdlFull, llFull, extraLoads, capSegments = null, activeSpanRange = null, lineRange = null) {
+  // Exact engineering interpolation of ULS & SLS Shear Force V(x), Bending Moment M(x) and ±Mu(x) at any global x (m)
+  function sampleBeamDiagramsAt(analysis, capSegments, spans, extraLoads, xRaw) {
+    const Ltot = Math.max(0.1, analysis.Ltot);
+    const nodeX = analysis.nodeX || [0, Ltot];
+    const nSp = spans.length;
+    const x = Math.min(Ltot, Math.max(0, Number(xRaw) || 0));
+
+    // Helper: interpolate (M, V, optional env fields) inside one span's point array, preserving point-load jumps
+    const evalSpanPts = (pts, spIdx, aTarget) => {
+      const spPts = pts.filter(p => p.spanIdx === spIdx);
+      if (!spPts.length) return { M: 0, V: 0, vL: 0, vR: 0, isJump: false, mPos: 0, mNeg: 0, vMax: 0, vMin: 0 };
+      const aC = Math.min(spPts[spPts.length - 1].a, Math.max(spPts[0].a, aTarget));
+      for (let i = 0; i < spPts.length; i++) {
+        if (Math.abs(spPts[i].a - aC) <= 1e-4) {
+          const pA = spPts[i];
+          const pB = (i + 1 < spPts.length && Math.abs(spPts[i + 1].a - aC) <= 1e-4) ? spPts[i + 1] : null;
+          if (pB) {
+            const hasJump = Math.abs(pA.V - pB.V) > 0.15;
+            return {
+              M: pA.M, V: pA.V, vL: pA.V, vR: pB.V, isJump: hasJump,
+              mPos: pA.mPos !== undefined ? Math.max(pA.mPos, pB.mPos) : pA.M,
+              mNeg: pA.mNeg !== undefined ? Math.min(pA.mNeg, pB.mNeg) : pA.M,
+              vMax: pA.vMax !== undefined ? Math.max(pA.vMax, pB.vMax) : Math.max(pA.V, pB.V),
+              vMin: pA.vMin !== undefined ? Math.min(pA.vMin, pB.vMin) : Math.min(pA.V, pB.V)
+            };
+          }
+          return {
+            M: pA.M, V: pA.V, vL: pA.V, vR: pA.V, isJump: false,
+            mPos: pA.mPos !== undefined ? pA.mPos : pA.M,
+            mNeg: pA.mNeg !== undefined ? pA.mNeg : pA.M,
+            vMax: pA.vMax !== undefined ? pA.vMax : pA.V,
+            vMin: pA.vMin !== undefined ? pA.vMin : pA.V
+          };
+        }
+        if (i + 1 < spPts.length && spPts[i].a < aC && spPts[i + 1].a > aC) {
+          const p1 = spPts[i], p2 = spPts[i + 1];
+          const t = (aC - p1.a) / Math.max(1e-9, p2.a - p1.a);
+          const lerp = (u, v) => u + t * (v - u);
+          const vI = lerp(p1.V, p2.V);
+          const mI = lerp(p1.M, p2.M);
+          return {
+            M: mI, V: vI, vL: vI, vR: vI, isJump: false,
+            mPos: p1.mPos !== undefined ? lerp(p1.mPos, p2.mPos) : mI,
+            mNeg: p1.mNeg !== undefined ? lerp(p1.mNeg, p2.mNeg) : mI,
+            vMax: p1.vMax !== undefined ? lerp(p1.vMax, p2.vMax) : vI,
+            vMin: p1.vMin !== undefined ? lerp(p1.vMin, p2.vMin) : vI
+          };
+        }
+      }
+      const last = spPts[spPts.length - 1];
+      return {
+        M: last.M, V: last.V, vL: last.V, vR: last.V, isJump: false,
+        mPos: last.mPos !== undefined ? last.mPos : last.M,
+        mNeg: last.mNeg !== undefined ? last.mNeg : last.M,
+        vMax: last.vMax !== undefined ? last.vMax : last.V,
+        vMin: last.vMin !== undefined ? last.vMin : last.V
+      };
+    };
+
+    // Check if x sits directly on an interior support (shows exact left/right shear jump!)
+    let interiorSupIdx = -1;
+    for (let k = 1; k < nSp; k++) {
+      if (Math.abs(x - nodeX[k]) <= 1e-4) {
+        interiorSupIdx = k;
+        break;
+      }
+    }
+
+    let spanIdx = nSp - 1;
+    for (let i = 0; i < nSp; i++) {
+      if (x <= nodeX[i + 1] + 1e-7) { spanIdx = i; break; }
+    }
+    const aLocal = Math.max(0, Math.min(spans[spanIdx], x - nodeX[spanIdx]));
+
+    const evalAt = (pts) => {
+      if (interiorSupIdx > 0) {
+        const left = evalSpanPts(pts, interiorSupIdx - 1, spans[interiorSupIdx - 1]);
+        const right = evalSpanPts(pts, interiorSupIdx, 0);
+        return {
+          M: left.M,
+          V: right.V,
+          vL: left.vR,
+          vR: right.vL,
+          isJump: Math.abs(left.vR - right.vL) > 0.15,
+          mPos: Math.max(left.mPos, right.mPos),
+          mNeg: Math.min(left.mNeg, right.mNeg),
+          vMax: Math.max(left.vMax, right.vMax),
+          vMin: Math.min(left.vMin, right.vMin)
+        };
+      }
+      return evalSpanPts(pts, spanIdx, aLocal);
+    };
+
+    const ulsFullS = evalAt(analysis.ulsFull.pts);
+    const envS = evalAt(analysis.envPts);
+    const slsCharS = evalAt(analysis.slsChar.pts);
+    const slsQpS = evalAt(analysis.slsQp.pts);
+
+    // Provided ±Mu(x) capacity at global x
+    let muPos = null, muNeg = null;
+    if (capSegments && capSegments.length) {
+      const seg = capSegments.find(s => x >= s.x1 - 1e-6 && x <= s.x2 + 1e-6) || capSegments[capSegments.length - 1];
+      if (seg) { muPos = seg.muPos; muNeg = seg.muNeg; }
+    }
+
+    return {
+      x, spanIdx, aLocal, interiorSupIdx,
+      ulsV: ulsFullS.V, ulsVL: ulsFullS.vL, ulsVR: ulsFullS.vR, ulsVJump: ulsFullS.isJump,
+      ulsVMax: envS.vMax, ulsVMin: envS.vMin,
+      ulsM: ulsFullS.M, ulsMPos: envS.mPos, ulsMNeg: envS.mNeg,
+      slsCharV: slsCharS.V, slsCharVL: slsCharS.vL, slsCharVR: slsCharS.vR, slsCharVJump: slsCharS.isJump,
+      slsCharM: slsCharS.M,
+      slsQpV: slsQpS.V, slsQpVL: slsQpS.vL, slsQpVR: slsQpS.vR, slsQpVJump: slsQpS.isJump,
+      slsQpM: slsQpS.M,
+      muPos, muNeg
+    };
+  }
+
+  function renderBeamDiagramsSvg(sys, spans, analysis, swPerM, sdlFull, llFull, extraLoads, capSegments = null, activeSpanRange = null, lineRange = null, psi2 = 0.25, diagramMode = "split") {
     const en = currentLang === "en";
-    const W = 540, padL = 44, padR = 22, iw = W - padL - padR;
+    const mode = (diagramMode === "uls" || diagramMode === "sls") ? diagramMode : "split";
+    const showUls = mode === "split" || mode === "uls";
+    const showSls = mode === "split" || mode === "sls";
+
+    const W = 560, padL = 48, padR = 20, iw = W - padL - padR;
     const Ltot = Math.max(0.1, analysis.Ltot);
     const sx = x => padL + (x / Ltot) * iw;
 
+    // Layout coordinates (all plots share identical horizontal X mapping for synchronized crosshair!)
+    const fbdY0 = 0, fbdH = 108, beamY = 66;
+    const ulsY0 = 112;
+    const ulsSfdMidY = ulsY0 + 66, ulsSfdHalf = 30;
+    const ulsBmdZeroY = ulsY0 + 168, ulsBmdHalf = 40;
+    const ulsBlockH = 236;
+
+    const slsY0 = showUls ? (ulsY0 + ulsBlockH + 8) : 112;
+    const slsSfdMidY = slsY0 + 66, slsSfdHalf = 30;
+    const slsBmdZeroY = slsY0 + 166, slsBmdHalf = 38;
+    const slsBlockH = 230;
+
+    const totalH = showSls ? (slsY0 + slsBlockH + 4) : (ulsY0 + ulsBlockH + 4);
+
     // 1. Free-body Loading & Supports diagram (y: 0..108)
-    const beamY = 66;
     const lr1 = lineRange && Number.isFinite(lineRange.x1) ? Math.min(Ltot, Math.max(0, Math.min(lineRange.x1, lineRange.x2))) : 0;
     const lr2 = lineRange && Number.isFinite(lineRange.x2) ? Math.min(Ltot, Math.max(0, Math.max(lineRange.x1, lineRange.x2))) : Ltot;
     const isFullRange = lr1 <= 1e-6 && lr2 >= Ltot - 1e-6;
     const hasMainLine = (sdlFull + llFull) > 1e-6 && (lr2 > lr1 + 1e-6);
     const hasFullUdl = (swPerM + sdlFull + llFull) > 1e-6;
-    const totalFullUdlUls = 1.4 * (swPerM + sdlFull) + 1.6 * llFull;
-    const swUls = 1.4 * swPerM;
-    const lineUls = 1.4 * sdlFull + 1.6 * llFull;
+    const fbdIsSls = mode === "sls";
+    const gFbd = fbdIsSls ? 1.0 : 1.4;
+    const qFbd = fbdIsSls ? 1.0 : 1.6;
+    const totalFullUdl = gFbd * (swPerM + sdlFull) + qFbd * llFull;
+    const swDisp = gFbd * swPerM;
+    const lineDisp = gFbd * sdlFull + qFbd * llFull;
+    const fbdReacts = fbdIsSls ? analysis.slsChar.reactions : analysis.ulsMaxReactions;
 
     // Draw supports
     const supLetters = ["A", "B", "C", "D"];
     let supportsSvg = "";
     if (sys === "cant") {
       supportsSvg += `<rect x="${padL - 8}" y="${beamY - 20}" width="8" height="40" fill="#cbd5e1" stroke="#334155" stroke-width="1.5"/>`;
-      supportsSvg += `<text x="${padL}" y="${beamY + 32}" text-anchor="middle" font-size="8.5" font-weight="bold" fill="#0f766e">RA=${num(analysis.ulsMaxReactions[0], 1)}kN</text>`;
+      supportsSvg += `<text x="${padL}" y="${beamY + 32}" text-anchor="middle" font-size="8.5" font-weight="bold" fill="${fbdIsSls ? "#047857" : "#0f766e"}">RA=${num(fbdReacts[0], 1)}kN</text>`;
     } else {
       analysis.nodeX.forEach((nx, i) => {
         const px = sx(nx);
@@ -8279,163 +8418,547 @@ window.RC_CALCULATORS = (function () {
         } else {
           supportsSvg += `<polygon points="${px},${beamY + 3} ${px - 7},${beamY + 15} ${px + 7},${beamY + 15}" fill="#e2e8f0" stroke="#334155" stroke-width="1.3"/>`;
         }
-        supportsSvg += `<text x="${px}" y="${beamY + 28}" text-anchor="middle" font-size="8" font-weight="bold" fill="#0f766e">R${supLetters[i] || i}=${num(analysis.ulsMaxReactions[i], 0)}kN</text>`;
+        supportsSvg += `<text x="${px}" y="${beamY + 28}" text-anchor="middle" font-size="8" font-weight="bold" fill="${fbdIsSls ? "#047857" : "#0f766e"}">R${supLetters[i] || i}=${num(fbdReacts[i], 0)}kN</text>`;
       });
     }
 
     // Active span subtle tint for multi-span beams
     let activeSpanTintFbd = "";
-    let activeSpanTintBmd = "";
+    let activeSpanTintUlsBmd = "";
+    let activeSpanTintSlsBmd = "";
     if (activeSpanRange && spans.length > 1) {
       const ax1 = sx(activeSpanRange.start);
       const ax2 = sx(activeSpanRange.end);
-      activeSpanTintFbd = `<rect x="${ax1.toFixed(1)}" y="18" width="${Math.max(1, ax2 - ax1).toFixed(1)}" height="84" fill="#dbeafe" fill-opacity="0.30" rx="3"/>`;
-      activeSpanTintBmd = `<rect x="${ax1.toFixed(1)}" y="226" width="${Math.max(1, ax2 - ax1).toFixed(1)}" height="94" fill="#dbeafe" fill-opacity="0.28" rx="3"/>`;
+      const aw = Math.max(1, ax2 - ax1).toFixed(1);
+      activeSpanTintFbd = `<rect x="${ax1.toFixed(1)}" y="18" width="${aw}" height="84" fill="#dbeafe" fill-opacity="0.30" rx="3"/>`;
+      activeSpanTintUlsBmd = `<rect x="${ax1.toFixed(1)}" y="${ulsBmdZeroY - ulsBmdHalf - 6}" width="${aw}" height="${ulsBmdHalf * 2 + 12}" fill="#dbeafe" fill-opacity="0.24" rx="3"/>`;
+      activeSpanTintSlsBmd = `<rect x="${ax1.toFixed(1)}" y="${slsBmdZeroY - slsBmdHalf - 6}" width="${aw}" height="${slsBmdHalf * 2 + 12}" fill="#d1fae5" fill-opacity="0.26" rx="3"/>`;
     }
 
-    // Draw main UDL / Line Load band (full span or custom x1 -> x2 range!)
+    // Draw main UDL / Line Load band
     let loadsSvg = "";
+    const udlFill = fbdIsSls ? "#d1fae5" : "#dbeafe";
+    const udlStroke = fbdIsSls ? "#10b981" : "#3b82f6";
+    const udlTxt = fbdIsSls ? "#065f46" : "#1d4ed8";
     if (isFullRange) {
       if (hasFullUdl) {
-        loadsSvg += `<rect x="${padL}" y="${beamY - 22}" width="${iw}" height="18" fill="#dbeafe" fill-opacity="0.7" stroke="#3b82f6" stroke-width="1"/>`;
-        loadsSvg += `<text x="${padL + iw / 2}" y="${beamY - 10}" text-anchor="middle" font-size="8.5" font-weight="bold" fill="#1d4ed8">w_ULS = ${num(totalFullUdlUls, 1)} kN/m</text>`;
+        loadsSvg += `<rect x="${padL}" y="${beamY - 22}" width="${iw}" height="18" fill="${udlFill}" fill-opacity="0.72" stroke="${udlStroke}" stroke-width="1"/>`;
+        loadsSvg += `<text x="${padL + iw / 2}" y="${beamY - 10}" text-anchor="middle" font-size="8.5" font-weight="bold" fill="${udlTxt}">${fbdIsSls ? "w_SLS(Char)" : "w_ULS"} = ${num(totalFullUdl, 1)} kN/m</text>`;
       }
     } else {
       if (swPerM > 1e-6) {
         loadsSvg += `<rect x="${padL}" y="${beamY - 13}" width="${iw}" height="9" fill="#e2e8f0" fill-opacity="0.8" stroke="#64748b" stroke-width="0.8"/>`;
-        loadsSvg += `<text x="${padL + 4}" y="${beamY - 6}" text-anchor="start" font-size="7" font-weight="bold" fill="#475569">SW ${num(swUls, 1)}</text>`;
+        loadsSvg += `<text x="${padL + 4}" y="${beamY - 6}" text-anchor="start" font-size="7" font-weight="bold" fill="#475569">SW ${num(swDisp, 1)}</text>`;
       }
       if (hasMainLine) {
         const lx1 = sx(lr1);
         const lx2 = sx(lr2);
         const topY = swPerM > 1e-6 ? beamY - 28 : beamY - 22;
         const bandH = swPerM > 1e-6 ? 15 : 18;
-        loadsSvg += `<rect x="${lx1.toFixed(1)}" y="${topY}" width="${Math.max(2, lx2 - lx1).toFixed(1)}" height="${bandH}" fill="#bfdbfe" fill-opacity="0.85" stroke="#2563eb" stroke-width="1.3"/>`;
-        loadsSvg += `<line x1="${lx1.toFixed(1)}" y1="${topY}" x2="${lx1.toFixed(1)}" y2="${beamY}" stroke="#2563eb" stroke-width="1" stroke-dasharray="2,2"/>`;
-        loadsSvg += `<line x1="${lx2.toFixed(1)}" y1="${topY}" x2="${lx2.toFixed(1)}" y2="${beamY}" stroke="#2563eb" stroke-width="1" stroke-dasharray="2,2"/>`;
+        loadsSvg += `<rect x="${lx1.toFixed(1)}" y="${topY}" width="${Math.max(2, lx2 - lx1).toFixed(1)}" height="${bandH}" fill="${fbdIsSls ? "#a7f3d0" : "#bfdbfe"}" fill-opacity="0.85" stroke="${udlStroke}" stroke-width="1.3"/>`;
+        loadsSvg += `<line x1="${lx1.toFixed(1)}" y1="${topY}" x2="${lx1.toFixed(1)}" y2="${beamY}" stroke="${udlStroke}" stroke-width="1" stroke-dasharray="2,2"/>`;
+        loadsSvg += `<line x1="${lx2.toFixed(1)}" y1="${topY}" x2="${lx2.toFixed(1)}" y2="${beamY}" stroke="${udlStroke}" stroke-width="1" stroke-dasharray="2,2"/>`;
         const lblX = Math.max(padL + 48, Math.min(padL + iw - 48, (lx1 + lx2) / 2));
-        loadsSvg += `<text x="${lblX.toFixed(1)}" y="${topY + bandH - 4}" text-anchor="middle" font-size="7.8" font-weight="bold" fill="#1e40af">${num(lineUls, 1)} kN/m (${num(lr1, 1)}–${num(lr2, 1)}m)</text>`;
+        loadsSvg += `<text x="${lblX.toFixed(1)}" y="${topY + bandH - 4}" text-anchor="middle" font-size="7.8" font-weight="bold" fill="${udlTxt}">${num(lineDisp, 1)} kN/m (${num(lr1, 1)}–${num(lr2, 1)}m)</text>`;
       }
     }
 
     // Draw extra point & partial UDL loads
     extraLoads.forEach(ld => {
       if (ld.type === "point") {
-        const P_uls = 1.4 * ld.gk + 1.6 * ld.qk;
+        const P_disp = gFbd * ld.gk + qFbd * ld.qk;
         const px = sx(Math.min(Ltot, Math.max(0, ld.x)));
         loadsSvg += `
           <line x1="${px}" y1="${beamY - 46}" x2="${px}" y2="${beamY - 5}" stroke="#dc2626" stroke-width="2"/>
           <polygon points="${px},${beamY - 3} ${px - 4},${beamY - 11} ${px + 4},${beamY - 11}" fill="#dc2626"/>
-          <text x="${px}" y="${beamY - 49}" text-anchor="middle" font-size="8.5" font-weight="bold" fill="#b91c1c">${num(P_uls, 0)}kN</text>
+          <text x="${px}" y="${beamY - 49}" text-anchor="middle" font-size="8.5" font-weight="bold" fill="#b91c1c">${num(P_disp, 0)}kN</text>
         `;
       } else {
-        const w_uls = 1.4 * ld.gk + 1.6 * ld.qk;
+        const w_disp = gFbd * ld.gk + qFbd * ld.qk;
         const x1 = sx(Math.min(Ltot, Math.max(0, Math.min(ld.x1, ld.x2))));
         const x2 = sx(Math.min(Ltot, Math.max(0, Math.max(ld.x1, ld.x2))));
         if (x2 > x1 + 1) {
           loadsSvg += `
             <rect x="${x1}" y="${beamY - 36}" width="${x2 - x1}" height="14" fill="#fef3c7" fill-opacity="0.85" stroke="#d97706" stroke-width="1.2"/>
-            <text x="${(x1 + x2) / 2}" y="${beamY - 26}" text-anchor="middle" font-size="8" font-weight="bold" fill="#92400e">+${num(w_uls, 1)}kN/m</text>
+            <text x="${(x1 + x2) / 2}" y="${beamY - 26}" text-anchor="middle" font-size="8" font-weight="bold" fill="#92400e">+${num(w_disp, 1)}kN/m</text>
           `;
         }
       }
     });
 
-    // 2. Shear Force Diagram (SFD, y: 118..206)
-    const sfdMidY = 162, sfdHalf = 34;
-    const maxV = Math.max(1, analysis.ulsMaxV);
-    const syV = v => sfdMidY - (v / maxV) * sfdHalf;
-    const vPolyPts = analysis.ulsFull.pts.map(p => `${sx(p.x).toFixed(1)},${syV(p.V).toFixed(1)}`);
-    const vArea = `${sx(0).toFixed(1)},${sfdMidY} ` + vPolyPts.join(" ") + ` ${sx(Ltot).toFixed(1)},${sfdMidY}`;
+    // Subtle vertical support guide lines spanning all plots
+    let supGuidesSvg = "";
+    if (sys !== "cant" && analysis.nodeX.length > 2) {
+      for (let i = 1; i < analysis.nodeX.length - 1; i++) {
+        const gx = sx(analysis.nodeX[i]).toFixed(1);
+        supGuidesSvg += `<line x1="${gx}" y1="${ulsY0}" x2="${gx}" y2="${totalH - 6}" stroke="#cbd5e1" stroke-width="0.9" stroke-dasharray="2,3"/>`;
+      }
+    }
 
-    // 3. Bending Moment Diagram (BMD — sagging DOWN, hogging UP! y: 222..334)
-    const bmdZeroY = 274, bmdHalf = 42;
-    const maxMDem = Math.max(1, analysis.ulsMaxSag, Math.abs(analysis.ulsMaxHog));
-    const scaleM = maxMDem * 1.15;
-    // Standard structural convention: sagging (+M) plotted DOWN (+y), hogging (-M) plotted UP (-y)!
-    const syM = m => bmdZeroY + (m / scaleM) * bmdHalf;
-    const syMCap = m => {
-      const clamped = Math.max(-scaleM * 1.12, Math.min(scaleM * 1.12, m));
-      return bmdZeroY + (clamped / scaleM) * bmdHalf;
+    // ==================== 2. ULS SFD & BMD BLOCK ====================
+    const maxV_uls = Math.max(1, analysis.ulsMaxV);
+    const syV_uls = v => ulsSfdMidY - (v / maxV_uls) * ulsSfdHalf;
+    const maxM_uls = Math.max(1, analysis.ulsMaxSag, Math.abs(analysis.ulsMaxHog));
+    const scaleM_uls = maxM_uls * 1.15;
+    const syM_uls = m => ulsBmdZeroY + (m / scaleM_uls) * ulsBmdHalf;
+    const syMCap_uls = m => {
+      const clamped = Math.max(-scaleM_uls * 1.12, Math.min(scaleM_uls * 1.12, m));
+      return ulsBmdZeroY + (clamped / scaleM_uls) * ulsBmdHalf;
     };
-    const envPosPts = analysis.envPts.map(p => `${sx(p.x).toFixed(1)},${syM(p.mPos).toFixed(1)}`).join(" ");
-    const envNegPts = analysis.envPts.map(p => `${sx(p.x).toFixed(1)},${syM(p.mNeg).toFixed(1)}`).join(" ");
-    const bmdArea = `${sx(0).toFixed(1)},${bmdZeroY} ` + envPosPts + ` ${sx(Ltot).toFixed(1)},${bmdZeroY}`;
-    const bmdNegArea = `${sx(0).toFixed(1)},${bmdZeroY} ` + envNegPts + ` ${sx(Ltot).toFixed(1)},${bmdZeroY}`;
-    const slsPts = analysis.slsChar.pts.map(p => `${sx(p.x).toFixed(1)},${syM(p.M).toFixed(1)}`).join(" ");
 
-    // Stepped Capacity Envelope (+/- Mu(x)) overlay on BMD!
-    let capSvg = "";
-    if (capSegments && capSegments.length) {
-      const posStep = [];
-      const negStep = [];
-      capSegments.forEach((seg, idx) => {
-        const x1p = sx(seg.x1).toFixed(1);
-        const x2p = sx(seg.x2).toFixed(1);
-        const yPos = syMCap(seg.muPos).toFixed(1);
-        const yNeg = syMCap(-seg.muNeg).toFixed(1);
-        if (idx === 0) {
-          posStep.push(`${x1p},${bmdZeroY.toFixed(1)}`);
-          negStep.push(`${x1p},${bmdZeroY.toFixed(1)}`);
-        }
-        posStep.push(`${x1p},${yPos}`, `${x2p},${yPos}`);
-        negStep.push(`${x1p},${yNeg}`, `${x2p},${yNeg}`);
-        if (idx === capSegments.length - 1) {
-          posStep.push(`${x2p},${bmdZeroY.toFixed(1)}`);
-          negStep.push(`${x2p},${bmdZeroY.toFixed(1)}`);
-        }
-      });
-      capSvg = `
-        <polyline points="${posStep.join(" ")}" fill="none" stroke="#15803d" stroke-width="2" stroke-linejoin="miter"/>
-        <polyline points="${negStep.join(" ")}" fill="none" stroke="#0f766e" stroke-width="2" stroke-linejoin="miter"/>
+    let ulsSvg = "";
+    if (showUls) {
+      const vPolyUls = analysis.ulsFull.pts.map(p => `${sx(p.x).toFixed(1)},${syV_uls(p.V).toFixed(1)}`);
+      const vAreaUls = `${sx(0).toFixed(1)},${ulsSfdMidY} ` + vPolyUls.join(" ") + ` ${sx(Ltot).toFixed(1)},${ulsSfdMidY}`;
+      const vEnvMaxPts = analysis.patternCount > 1 ? analysis.envPts.map(p => `${sx(p.x).toFixed(1)},${syV_uls(p.vMax).toFixed(1)}`).join(" ") : "";
+      const vEnvMinPts = analysis.patternCount > 1 ? analysis.envPts.map(p => `${sx(p.x).toFixed(1)},${syV_uls(p.vMin).toFixed(1)}`).join(" ") : "";
+
+      const envPosPts = analysis.envPts.map(p => `${sx(p.x).toFixed(1)},${syM_uls(p.mPos).toFixed(1)}`).join(" ");
+      const envNegPts = analysis.envPts.map(p => `${sx(p.x).toFixed(1)},${syM_uls(p.mNeg).toFixed(1)}`).join(" ");
+      const bmdAreaUls = `${sx(0).toFixed(1)},${ulsBmdZeroY} ` + envPosPts + ` ${sx(Ltot).toFixed(1)},${ulsBmdZeroY}`;
+      const bmdNegAreaUls = `${sx(0).toFixed(1)},${ulsBmdZeroY} ` + envNegPts + ` ${sx(Ltot).toFixed(1)},${ulsBmdZeroY}`;
+
+      // Stepped Capacity Envelope (+/- Mu(x)) overlay on ULS BMD
+      let capSvg = "";
+      if (capSegments && capSegments.length) {
+        const posStep = [];
+        const negStep = [];
+        capSegments.forEach((seg, idx) => {
+          const x1p = sx(seg.x1).toFixed(1);
+          const x2p = sx(seg.x2).toFixed(1);
+          const yPos = syMCap_uls(seg.muPos).toFixed(1);
+          const yNeg = syMCap_uls(-seg.muNeg).toFixed(1);
+          if (idx === 0) {
+            posStep.push(`${x1p},${ulsBmdZeroY.toFixed(1)}`);
+            negStep.push(`${x1p},${ulsBmdZeroY.toFixed(1)}`);
+          }
+          posStep.push(`${x1p},${yPos}`, `${x2p},${yPos}`);
+          negStep.push(`${x1p},${yNeg}`, `${x2p},${yNeg}`);
+          if (idx === capSegments.length - 1) {
+            posStep.push(`${x2p},${ulsBmdZeroY.toFixed(1)}`);
+            negStep.push(`${x2p},${ulsBmdZeroY.toFixed(1)}`);
+          }
+        });
+        capSvg = `
+          <polyline points="${posStep.join(" ")}" fill="none" stroke="#15803d" stroke-width="1.9" stroke-linejoin="miter"/>
+          <polyline points="${negStep.join(" ")}" fill="none" stroke="#0f766e" stroke-width="1.9" stroke-linejoin="miter"/>
+        `;
+      }
+
+      ulsSvg = `
+        <!-- ULS Section Band -->
+        <rect x="6" y="${ulsY0}" width="${W - 12}" height="${ulsBlockH}" rx="10" fill="#eef2ff" fill-opacity="0.35" stroke="#c7d2fe" stroke-width="1"/>
+        <rect x="12" y="${ulsY0 + 6}" width="174" height="16" rx="8" fill="#4338ca"/>
+        <text x="99" y="${ulsY0 + 17}" text-anchor="middle" font-size="8.5" font-weight="bold" fill="#ffffff">${en ? "⚡ ULS (1.4×Dead + 1.6×Live)" : "⚡ ULS 極限狀態 (1.4D + 1.6L)"}</text>
+        <text x="${W - 14}" y="${ulsY0 + 17}" text-anchor="end" font-size="8" font-weight="bold" fill="#4338ca">${en ? `Vmax=${num(analysis.ulsMaxV, 1)} kN · Sag +${num(analysis.ulsMaxSag, 1)} / Hog ${num(analysis.ulsMaxHog, 1)} kNm` : `最大剪力 ${num(analysis.ulsMaxV, 1)} kN · 正彎矩 +${num(analysis.ulsMaxSag, 1)} / 負彎矩 ${num(analysis.ulsMaxHog, 1)} kNm`}</text>
+
+        <!-- ULS SFD -->
+        <text x="14" y="${ulsY0 + 34}" font-size="8.5" font-weight="bold" fill="#0369a1">${en ? `ULS SFD — Shear Force V_ULS (Max ${num(analysis.ulsMaxV, 1)} kN)` : `ULS 剪力圖 SFD — V_ULS（最大 ${num(analysis.ulsMaxV, 1)} kN）`}</text>
+        <line x1="${padL}" y1="${ulsSfdMidY}" x2="${padL + iw}" y2="${ulsSfdMidY}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3,2"/>
+        <polygon points="${vAreaUls}" fill="#0ea5e9" fill-opacity="0.18"/>
+        <polyline points="${vPolyUls.join(" ")}" fill="none" stroke="#0284c7" stroke-width="2"/>
+        ${analysis.patternCount > 1 ? `
+          <polyline points="${vEnvMaxPts}" fill="none" stroke="#0369a1" stroke-width="1" stroke-dasharray="3,2" opacity="0.75"/>
+          <polyline points="${vEnvMinPts}" fill="none" stroke="#0369a1" stroke-width="1" stroke-dasharray="3,2" opacity="0.75"/>
+        ` : ""}
+        <text x="${padL - 5}" y="${ulsSfdMidY - ulsSfdHalf + 4}" text-anchor="end" font-size="7.8" fill="#64748b">+${num(maxV_uls, 0)}</text>
+        <text x="${padL - 5}" y="${ulsSfdMidY + 3}" text-anchor="end" font-size="7.5" fill="#94a3b8">0</text>
+        <text x="${padL - 5}" y="${ulsSfdMidY + ulsSfdHalf + 3}" text-anchor="end" font-size="7.8" fill="#64748b">-${num(maxV_uls, 0)}</text>
+
+        <!-- Sub-divider inside ULS -->
+        <line x1="14" y1="${ulsY0 + 105}" x2="${W - 14}" y2="${ulsY0 + 105}" stroke="#c7d2fe" stroke-width="0.9" stroke-dasharray="4,3"/>
+
+        <!-- ULS BMD -->
+        ${activeSpanTintUlsBmd}
+        <text x="14" y="${ulsY0 + 119}" font-size="8.5" font-weight="bold" fill="#4338ca">${en ? `ULS BMD — Moment Envelope M_ULS (Sag +${num(analysis.ulsMaxSag, 1)} / Hog ${num(analysis.ulsMaxHog, 1)} kNm)` : `ULS 彎矩圖 BMD — 設計彎矩包絡（跨中 +${num(analysis.ulsMaxSag, 1)} / 支座 ${num(analysis.ulsMaxHog, 1)} kNm）`}</text>
+        <line x1="${padL}" y1="${ulsBmdZeroY}" x2="${padL + iw}" y2="${ulsBmdZeroY}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3,2"/>
+        <polygon points="${bmdAreaUls}" fill="#6366f1" fill-opacity="0.16"/>
+        <polygon points="${bmdNegAreaUls}" fill="#ef4444" fill-opacity="0.14"/>
+        <polyline points="${envPosPts}" fill="none" stroke="#4f46e5" stroke-width="2"/>
+        ${analysis.patternCount > 1 ? `<polyline points="${envNegPts}" fill="none" stroke="#dc2626" stroke-width="1.8"/>` : ""}
+        ${capSvg}
+        <text x="${padL - 5}" y="${ulsBmdZeroY - ulsBmdHalf + 4}" text-anchor="end" font-size="7.8" fill="#b91c1c">${en ? "Hog -" : "負-"}${num(scaleM_uls, 0)}</text>
+        <text x="${padL - 5}" y="${ulsBmdZeroY + 3}" text-anchor="end" font-size="7.5" fill="#94a3b8">0</text>
+        <text x="${padL - 5}" y="${ulsBmdZeroY + ulsBmdHalf + 3}" text-anchor="end" font-size="7.8" fill="#4338ca">${en ? "Sag +" : "正+"}${num(scaleM_uls, 0)}</text>
+        <text x="16" y="${ulsY0 + ulsBlockH - 7}" text-anchor="start" font-size="7.8" font-weight="bold" fill="#15803d">${capSvg ? (en ? "━ Solid Green Step: Provided ±Mu(x) Capacity" : "━ 綠色階梯實線：實配 ±Mu(x) 抗彎承載力") : ""}</text>
+        <text x="${W - 16}" y="${ulsY0 + ulsBlockH - 7}" text-anchor="end" font-size="7.8" fill="#4f46e5">${analysis.patternCount > 1 ? (en ? "Indigo/Red: ULS Pattern Envelope" : "藍/紅線：ULS 活載棋盤包絡") : (en ? "Indigo: ULS Bending Moment M_ULS" : "藍線：ULS 設計彎矩 M_ULS")}</text>
       `;
     }
 
-    return `
-      <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-2xs">
-        <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
-          <span class="text-xs font-extrabold text-slate-900">${en ? "Live Loading, Shear Force (SFD) &amp; Bending Moment (BMD) with ±Mu(x) Capacity" : "即時荷載、剪力圖（SFD）與彎矩圖（BMD 疊加實配 ±Mu 承載力包絡）"}</span>
-          <span class="text-[10.5px] font-mono text-slate-500">${en ? `Total L = ${num(Ltot, 2)} m${analysis.patternCount > 1 ? ` · ${analysis.patternCount} ULS Pattern Cases` : ""}` : `總長 L = ${num(Ltot, 2)} m${analysis.patternCount > 1 ? ` · 已包絡 ${analysis.patternCount} 組活載分佈` : ""}`}</span>
+    // ==================== 3. SLS SFD & BMD BLOCK (SEPARATED!) ====================
+    const maxV_sls = Math.max(1, analysis.slsChar.maxAbsV, analysis.slsQp.maxAbsV);
+    const syV_sls = v => slsSfdMidY - (v / maxV_sls) * slsSfdHalf;
+    const maxM_sls = Math.max(1, analysis.slsChar.maxSag, Math.abs(analysis.slsChar.maxHog), analysis.slsQp.maxSag, Math.abs(analysis.slsQp.maxHog));
+    const scaleM_sls = maxM_sls * 1.15;
+    const syM_sls = m => slsBmdZeroY + (m / scaleM_sls) * slsBmdHalf;
+
+    let slsSvg = "";
+    if (showSls) {
+      const vPolySlsChar = analysis.slsChar.pts.map(p => `${sx(p.x).toFixed(1)},${syV_sls(p.V).toFixed(1)}`);
+      const vAreaSlsChar = `${sx(0).toFixed(1)},${slsSfdMidY} ` + vPolySlsChar.join(" ") + ` ${sx(Ltot).toFixed(1)},${slsSfdMidY}`;
+      const vPolySlsQp = analysis.slsQp.pts.map(p => `${sx(p.x).toFixed(1)},${syV_sls(p.V).toFixed(1)}`).join(" ");
+
+      const mPolySlsChar = analysis.slsChar.pts.map(p => `${sx(p.x).toFixed(1)},${syM_sls(p.M).toFixed(1)}`);
+      const mAreaSlsChar = `${sx(0).toFixed(1)},${slsBmdZeroY} ` + mPolySlsChar.join(" ") + ` ${sx(Ltot).toFixed(1)},${slsBmdZeroY}`;
+      const mPolySlsQp = analysis.slsQp.pts.map(p => `${sx(p.x).toFixed(1)},${syM_sls(p.M).toFixed(1)}`).join(" ");
+
+      slsSvg = `
+        <!-- SLS Section Band -->
+        <rect x="6" y="${slsY0}" width="${W - 12}" height="${slsBlockH}" rx="10" fill="#ecfdf5" fill-opacity="0.48" stroke="#a7f3d0" stroke-width="1"/>
+        <rect x="12" y="${slsY0 + 6}" width="194" height="16" rx="8" fill="#047857"/>
+        <text x="109" y="${slsY0 + 17}" text-anchor="middle" font-size="8.5" font-weight="bold" fill="#ffffff">${en ? `📐 SLS (Char. 1D+1L &amp; QP 1D+${num(psi2, 2)}L)` : `📐 SLS 正常使用 (特徵 1D+1L / 準永久)`}</text>
+        <text x="${W - 14}" y="${slsY0 + 17}" text-anchor="end" font-size="8" font-weight="bold" fill="#065f46">${en ? `V_SLS=${num(analysis.slsChar.maxAbsV, 1)} kN · Sag +${num(analysis.slsChar.maxSag, 1)} / Hog ${num(analysis.slsChar.maxHog, 1)} kNm` : `最大剪力 ${num(analysis.slsChar.maxAbsV, 1)} kN · 正彎矩 +${num(analysis.slsChar.maxSag, 1)} / 負彎矩 ${num(analysis.slsChar.maxHog, 1)} kNm`}</text>
+
+        <!-- SLS SFD -->
+        <text x="14" y="${slsY0 + 34}" font-size="8.5" font-weight="bold" fill="#047857">${en ? `SLS SFD — Service Shear V_SLS (Char. Max ${num(analysis.slsChar.maxAbsV, 1)} kN)` : `SLS 剪力圖 SFD — V_SLS（特徵最大 ${num(analysis.slsChar.maxAbsV, 1)} kN）`}</text>
+        <line x1="${padL}" y1="${slsSfdMidY}" x2="${padL + iw}" y2="${slsSfdMidY}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3,2"/>
+        <polygon points="${vAreaSlsChar}" fill="#10b981" fill-opacity="0.18"/>
+        <polyline points="${vPolySlsChar.join(" ")}" fill="none" stroke="#059669" stroke-width="2"/>
+        <polyline points="${vPolySlsQp}" fill="none" stroke="#0f766e" stroke-width="1.4" stroke-dasharray="4,3"/>
+        <text x="${padL - 5}" y="${slsSfdMidY - slsSfdHalf + 4}" text-anchor="end" font-size="7.8" fill="#64748b">+${num(maxV_sls, 0)}</text>
+        <text x="${padL - 5}" y="${slsSfdMidY + 3}" text-anchor="end" font-size="7.5" fill="#94a3b8">0</text>
+        <text x="${padL - 5}" y="${slsSfdMidY + slsSfdHalf + 3}" text-anchor="end" font-size="7.8" fill="#64748b">-${num(maxV_sls, 0)}</text>
+
+        <!-- Sub-divider inside SLS -->
+        <line x1="14" y1="${slsY0 + 105}" x2="${W - 14}" y2="${slsY0 + 105}" stroke="#a7f3d0" stroke-width="0.9" stroke-dasharray="4,3"/>
+
+        <!-- SLS BMD -->
+        ${activeSpanTintSlsBmd}
+        <text x="14" y="${slsY0 + 119}" font-size="8.5" font-weight="bold" fill="#047857">${en ? `SLS BMD — Service Moment M_SLS (Char. +${num(analysis.slsChar.maxSag, 1)} / ${num(analysis.slsChar.maxHog, 1)} · QP +${num(analysis.slsQp.maxSag, 1)} / ${num(analysis.slsQp.maxHog, 1)} kNm)` : `SLS 彎矩圖 BMD — 特徵 +${num(analysis.slsChar.maxSag, 1)} / ${num(analysis.slsChar.maxHog, 1)} ｜ 準永久 +${num(analysis.slsQp.maxSag, 1)} / ${num(analysis.slsQp.maxHog, 1)} kNm`}</text>
+        <line x1="${padL}" y1="${slsBmdZeroY}" x2="${padL + iw}" y2="${slsBmdZeroY}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3,2"/>
+        <polygon points="${mAreaSlsChar}" fill="#10b981" fill-opacity="0.16"/>
+        <polyline points="${mPolySlsChar.join(" ")}" fill="none" stroke="#059669" stroke-width="2"/>
+        <polyline points="${mPolySlsQp}" fill="none" stroke="#0f766e" stroke-width="1.5" stroke-dasharray="4,3"/>
+        <text x="${padL - 5}" y="${slsBmdZeroY - slsBmdHalf + 4}" text-anchor="end" font-size="7.8" fill="#b45309">${en ? "Hog -" : "負-"}${num(scaleM_sls, 0)}</text>
+        <text x="${padL - 5}" y="${slsBmdZeroY + 3}" text-anchor="end" font-size="7.5" fill="#94a3b8">0</text>
+        <text x="${padL - 5}" y="${slsBmdZeroY + slsBmdHalf + 3}" text-anchor="end" font-size="7.8" fill="#047857">${en ? "Sag +" : "正+"}${num(scaleM_sls, 0)}</text>
+        <text x="16" y="${slsY0 + slsBlockH - 7}" text-anchor="start" font-size="7.8" font-weight="bold" fill="#059669">${en ? "━ Solid Emerald: Char. (1.0×Dead + 1.0×Live)" : "━ 綠色實線：特徵組合 Char. (1.0×Dead + 1.0×Live)"}</text>
+        <text x="${W - 16}" y="${slsY0 + slsBlockH - 7}" text-anchor="end" font-size="7.8" font-weight="bold" fill="#0f766e">${en ? `--- Dashed Teal: Quasi-Perm (Dead + ${num(psi2, 2)}×Live)` : `--- 虛線：準永久 Quasi-Perm (Dead + ${num(psi2, 2)}×Live)`}</text>
+      `;
+    }
+
+    const modeBtnCls = (active) => active
+      ? "px-2.5 py-1 rounded-lg bg-blue-700 text-white font-bold shadow-2xs transition"
+      : "px-2.5 py-1 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-white/70 font-semibold transition";
+
+    const html = `
+      <div id="beamDiagCard" class="bg-white border border-slate-200 rounded-2xl p-4 shadow-2xs space-y-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span class="text-xs font-extrabold text-slate-900">${en ? "Interactive Loading, SFD &amp; BMD (ULS &amp; SLS Separated)" : "互動荷載、剪力圖（SFD）與彎矩圖（BMD — ULS 與 SLS 分開顯示）"}</span>
+            <span class="block text-[10.5px] font-mono text-slate-500">${en ? `Total L = ${num(Ltot, 2)} m${analysis.patternCount > 1 ? ` · ${analysis.patternCount} ULS Pattern Cases` : ""}` : `總長 L = ${num(Ltot, 2)} m${analysis.patternCount > 1 ? ` · 已包絡 ${analysis.patternCount} 組活載分佈` : ""}`}</span>
+          </div>
+          <div class="inline-flex items-center gap-1 bg-slate-100 p-0.5 rounded-xl text-[11px] border border-slate-200/80">
+            <button id="b_diag_split" type="button" class="${modeBtnCls(mode === "split")}">${en ? "⊞ ULS + SLS" : "⊞ ULS ＋ SLS 分開"}</button>
+            <button id="b_diag_uls" type="button" class="${modeBtnCls(mode === "uls")}">${en ? "⚡ ULS Only" : "⚡ 僅 ULS"}</button>
+            <button id="b_diag_sls" type="button" class="${modeBtnCls(mode === "sls")}">${en ? "📐 SLS Only" : "📐 僅 SLS"}</button>
+          </div>
         </div>
-        <svg viewBox="0 0 ${W} 348" class="w-full h-auto bg-slate-50/70 rounded-xl border border-slate-200/80">
-          <!-- 1. Loading FBD -->
-          ${activeSpanTintFbd}
-          <text x="10" y="14" font-size="9" font-weight="bold" fill="#475569">${en ? "1. ULS Loading &amp; Reactions" : "1. 荷載示意與 ULS 支座反力"}</text>
-          ${loadsSvg}
-          <line x1="${padL}" y1="${beamY}" x2="${padL + iw}" y2="${beamY}" stroke="#0f172a" stroke-width="3.6" stroke-linecap="round"/>
-          ${supportsSvg}
 
-          <!-- Divider -->
-          <line x1="10" y1="108" x2="${W - 10}" y2="108" stroke="#e2e8f0" stroke-width="1"/>
+        <!-- Pinned Live Hover Readout Bar -->
+        <div id="b_hover_bar" class="rounded-xl bg-slate-50 border border-slate-200/90 px-3 py-1.5 text-[11px] text-slate-600 flex flex-wrap items-center justify-between gap-2 min-h-[34px]">
+          <span>${en ? "🖱️ Hover anywhere on the diagrams below to inspect exact ULS &amp; SLS values (click to pin / unpin)" : "🖱️ 將鼠標移至下方圖表任意位置，即可查看該處 ULS 與 SLS 精確彎矩 M、剪力 V 與承載力 ±Mu（點擊可鎖定位置）"}</span>
+        </div>
 
-          <!-- 2. SFD -->
-          <text x="10" y="122" font-size="9" font-weight="bold" fill="#0369a1">${en ? `2. SFD — V_ULS (Max ${num(analysis.ulsMaxV, 1)} kN)` : `2. 剪力圖 SFD — V_ULS（最大 ${num(analysis.ulsMaxV, 1)} kN）`}</text>
-          <line x1="${padL}" y1="${sfdMidY}" x2="${padL + iw}" y2="${sfdMidY}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3,2"/>
-          <polygon points="${vArea}" fill="#0ea5e9" fill-opacity="0.18"/>
-          <polyline points="${vPolyPts.join(" ")}" fill="none" stroke="#0284c7" stroke-width="2"/>
-          <text x="${padL - 4}" y="${sfdMidY - sfdHalf + 4}" text-anchor="end" font-size="8" fill="#64748b">+${num(maxV, 0)}</text>
-          <text x="${padL - 4}" y="${sfdMidY + sfdHalf + 3}" text-anchor="end" font-size="8" fill="#64748b">-${num(maxV, 0)}</text>
+        <!-- Interactive SVG Wrapper with Floating Tooltip -->
+        <div id="b_diag_wrap" class="relative select-none">
+          <svg id="beamDiagSvg" viewBox="0 0 ${W} ${totalH}" class="w-full h-auto bg-slate-50/70 rounded-xl border border-slate-200/80 block">
+            <!-- 1. Loading FBD -->
+            ${activeSpanTintFbd}
+            <text x="12" y="14" font-size="9" font-weight="bold" fill="#475569">${fbdIsSls ? (en ? "1. SLS Characteristic Loading &amp; Reactions (1.0×Dead + 1.0×Live)" : "1. 荷載示意與 SLS 特徵支座反力（1.0×Dead + 1.0×Live）") : (en ? "1. ULS Loading &amp; Reactions (1.4×Dead + 1.6×Live)" : "1. 荷載示意與 ULS 支座反力（1.4×Dead + 1.6×Live）")}</text>
+            ${loadsSvg}
+            <line x1="${padL}" y1="${beamY}" x2="${padL + iw}" y2="${beamY}" stroke="#0f172a" stroke-width="3.6" stroke-linecap="round"/>
+            ${supportsSvg}
 
-          <!-- Divider -->
-          <line x1="10" y1="210" x2="${W - 10}" y2="210" stroke="#e2e8f0" stroke-width="1"/>
+            ${supGuidesSvg}
+            ${ulsSvg}
+            ${slsSvg}
 
-          <!-- 3. BMD (Tension side: Hogging UP, Sagging DOWN) + Stepped Capacity Envelope -->
-          ${activeSpanTintBmd}
-          <text x="10" y="224" font-size="9" font-weight="bold" fill="#4338ca">${en ? `3. BMD — M_ULS Envelope (Sag +${num(analysis.ulsMaxSag, 1)} / Hog ${num(analysis.ulsMaxHog, 1)} kNm)` : `3. 彎矩圖 BMD — ULS 包絡（跨中 +${num(analysis.ulsMaxSag, 1)} / 支座 ${num(analysis.ulsMaxHog, 1)} kNm）`}</text>
-          <line x1="${padL}" y1="${bmdZeroY}" x2="${padL + iw}" y2="${bmdZeroY}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3,2"/>
-          <polygon points="${bmdArea}" fill="#6366f1" fill-opacity="0.16"/>
-          <polygon points="${bmdNegArea}" fill="#ef4444" fill-opacity="0.14"/>
-          <polyline points="${envPosPts}" fill="none" stroke="#4f46e5" stroke-width="2"/>
-          ${analysis.patternCount > 1 ? `<polyline points="${envNegPts}" fill="none" stroke="#dc2626" stroke-width="1.8"/>` : ""}
-          <polyline points="${slsPts}" fill="none" stroke="#059669" stroke-width="1.3" stroke-dasharray="4,3"/>
-          ${capSvg}
-          <text x="${padL - 4}" y="${bmdZeroY - bmdHalf + 4}" text-anchor="end" font-size="8" fill="#b91c1c">${en ? "Hog -" : "負矩-"}${num(scaleM, 0)}</text>
-          <text x="${padL - 4}" y="${bmdZeroY + bmdHalf + 3}" text-anchor="end" font-size="8" fill="#4338ca">${en ? "Sag +" : "正矩+"}${num(scaleM, 0)}</text>
-          <text x="12" y="342" text-anchor="start" font-size="8" font-weight="bold" fill="#15803d">${capSvg ? (en ? "━ Solid Green Step: Provided ±Mu(x) Capacity" : "━ 綠色階梯實線：實配 ±Mu(x) 抗彎承載力") : ""}</text>
-          <text x="${W - 12}" y="342" text-anchor="end" font-size="8" fill="#059669">${en ? "--- Dashed: SLS Char. (1.0×Dead + 1.0×Live)" : "--- 虛線：SLS 特徵彎矩 (1.0×Dead + 1.0×Live)"}</text>
-        </svg>
+            <!-- Interactive Synchronized Hover Crosshair & Curve Markers -->
+            <g id="b_hover_overlay" style="pointer-events:none; display:none;">
+              <line id="b_hover_vline" x1="${padL}" y1="18" x2="${padL}" y2="${totalH - 6}" stroke="#0f172a" stroke-width="1.2" stroke-dasharray="3,2" opacity="0.75"/>
+              <g id="b_hover_xpill_g" transform="translate(${padL}, 4)">
+                <rect x="-28" y="0" width="56" height="14" rx="7" fill="#0f172a"/>
+                <text id="b_hover_xpill_txt" x="0" y="10" text-anchor="middle" font-size="8" font-weight="bold" fill="#ffffff">x=0.00m</text>
+              </g>
+              ${showUls ? `
+                <circle id="b_dot_v_uls" cx="${padL}" cy="${ulsSfdMidY}" r="4.2" fill="#0284c7" stroke="#ffffff" stroke-width="1.6"/>
+                <circle id="b_dot_m_uls_pos" cx="${padL}" cy="${ulsBmdZeroY}" r="4.2" fill="#4f46e5" stroke="#ffffff" stroke-width="1.6"/>
+                <circle id="b_dot_m_uls_neg" cx="${padL}" cy="${ulsBmdZeroY}" r="3.8" fill="#dc2626" stroke="#ffffff" stroke-width="1.4" style="display:none;"/>
+              ` : ""}
+              ${showSls ? `
+                <circle id="b_dot_v_sls" cx="${padL}" cy="${slsSfdMidY}" r="4.2" fill="#059669" stroke="#ffffff" stroke-width="1.6"/>
+                <circle id="b_dot_m_sls_char" cx="${padL}" cy="${slsBmdZeroY}" r="4.2" fill="#059669" stroke="#ffffff" stroke-width="1.6"/>
+                <circle id="b_dot_m_sls_qp" cx="${padL}" cy="${slsBmdZeroY}" r="3.6" fill="#0f766e" stroke="#ffffff" stroke-width="1.3"/>
+              ` : ""}
+            </g>
+
+            <!-- Full-height Pointer Capture Rect -->
+            <rect id="b_hover_hit" x="${padL}" y="0" width="${iw}" height="${totalH}" fill="transparent" style="cursor:crosshair; touch-action:none;"/>
+          </svg>
+
+          <!-- Floating Smart Tooltip (auto-flips left/right so never clipped!) -->
+          <div id="b_hover_tip" class="hidden pointer-events-none absolute z-20 bg-slate-900/95 text-white rounded-xl shadow-xl border border-slate-700/80 px-3 py-2 text-[11px] leading-snug min-w-[215px] max-w-[265px]"></div>
+        </div>
       </div>
     `;
+
+    const meta = {
+      en, mode, showUls, showSls, sys, spans, analysis, extraLoads, capSegments, psi2,
+      W, totalH, padL, padR, iw, Ltot,
+      ulsSfdMidY, ulsSfdHalf, maxV_uls,
+      ulsBmdZeroY, ulsBmdHalf, scaleM_uls,
+      slsSfdMidY, slsSfdHalf, maxV_sls,
+      slsBmdZeroY, slsBmdHalf, scaleM_sls
+    };
+    return { html, meta };
+  }
+
+  function attachBeamDiagramInteractivity(meta, onModeChange) {
+    if (!meta) return;
+    const {
+      en, mode, showUls, showSls, sys, spans, analysis, extraLoads, capSegments, psi2,
+      W, totalH, padL, iw, Ltot,
+      ulsSfdMidY, ulsSfdHalf, maxV_uls,
+      ulsBmdZeroY, ulsBmdHalf, scaleM_uls,
+      slsSfdMidY, slsSfdHalf, maxV_sls,
+      slsBmdZeroY, slsBmdHalf, scaleM_sls
+    } = meta;
+
+    const bSplit = document.getElementById("b_diag_split");
+    const bUls = document.getElementById("b_diag_uls");
+    const bSls = document.getElementById("b_diag_sls");
+    if (bSplit && typeof bSplit.addEventListener === "function") bSplit.addEventListener("click", () => onModeChange("split"));
+    if (bUls && typeof bUls.addEventListener === "function") bUls.addEventListener("click", () => onModeChange("uls"));
+    if (bSls && typeof bSls.addEventListener === "function") bSls.addEventListener("click", () => onModeChange("sls"));
+
+    const svgEl = document.getElementById("beamDiagSvg");
+    const hitEl = document.getElementById("b_hover_hit");
+    const overlayEl = document.getElementById("b_hover_overlay");
+    const vlineEl = document.getElementById("b_hover_vline");
+    const xpillG = document.getElementById("b_hover_xpill_g");
+    const xpillTxt = document.getElementById("b_hover_xpill_txt");
+    const tipEl = document.getElementById("b_hover_tip");
+    const barEl = document.getElementById("b_hover_bar");
+    const wrapEl = document.getElementById("b_diag_wrap");
+
+    if (!svgEl || !hitEl || typeof hitEl.addEventListener !== "function") return;
+
+    const supLetters = ["A", "B", "C", "D"];
+    // Build snap landmarks (supports, point loads, peak ULS sagging)
+    const snapPts = [];
+    (analysis.nodeX || [0, Ltot]).forEach((nx, i) => {
+      if (sys === "cant" && i === 1) {
+        snapPts.push({ x: nx, label: en ? "Free Tip" : "懸挑端" });
+      } else {
+        snapPts.push({ x: nx, label: en ? `Support ${supLetters[i] || i}` : `支座 ${supLetters[i] || i}` });
+      }
+    });
+    (extraLoads || []).forEach((ld, idx) => {
+      if (ld.type === "point") {
+        const px = Math.min(Ltot, Math.max(0, ld.x));
+        snapPts.push({ x: px, label: en ? `Point P${idx + 1}` : `集中力 P${idx + 1}` });
+      }
+    });
+    // Add global max sagging point as a snap landmark
+    let bestSagPt = null;
+    (analysis.envPts || []).forEach(p => {
+      if (p.mPos > 0.2 && (!bestSagPt || p.mPos > bestSagPt.mPos)) bestSagPt = p;
+    });
+    if (bestSagPt && bestSagPt.x > 0.05 && bestSagPt.x < Ltot - 0.05) {
+      snapPts.push({ x: bestSagPt.x, label: en ? "Max M⁺" : "最大正彎矩" });
+    }
+
+    const fmtSigned = (v, dec = 1) => {
+      const val = Math.abs(v) < 0.05 ? 0 : v;
+      return `${val > 0 ? "+" : ""}${num(val, dec)}`;
+    };
+    const fmtShear = (val, vL, vR, isJump) => isJump
+      ? `${fmtSigned(vL, 1)} / ${fmtSigned(vR, 1)} kN`
+      : `${fmtSigned(val, 1)} kN`;
+
+    const idleBarHtml = `<span>${en ? "🖱️ Hover anywhere on the diagrams below to inspect exact ULS &amp; SLS values (click to pin / unpin)" : "🖱️ 將鼠標移至下方圖表任意位置，即可查看該處 ULS 與 SLS 精確彎矩 M、剪力 V 與承載力 ±Mu（點擊可鎖定位置）"}</span>`;
+    let pinnedX = null;
+
+    const sx = x => padL + (x / Ltot) * iw;
+    const syV_uls = v => ulsSfdMidY - (v / maxV_uls) * ulsSfdHalf;
+    const syM_uls = m => ulsBmdZeroY + (m / scaleM_uls) * ulsBmdHalf;
+    const syV_sls = v => slsSfdMidY - (v / maxV_sls) * slsSfdHalf;
+    const syM_sls = m => slsBmdZeroY + (m / scaleM_sls) * slsBmdHalf;
+
+    function renderAtX(rawX, clientYRelFrac, isPinned) {
+      let x = Math.min(Ltot, Math.max(0, rawX));
+      let snapLabel = "";
+      const snapTol = Ltot * 0.014;
+      let bestDist = snapTol;
+      for (let i = 0; i < snapPts.length; i++) {
+        const d = Math.abs(x - snapPts[i].x);
+        if (d < bestDist) {
+          bestDist = d;
+          x = snapPts[i].x;
+          snapLabel = snapPts[i].label;
+        }
+      }
+
+      const s = sampleBeamDiagramsAt(analysis, capSegments, spans, extraLoads, x);
+      const px = sx(s.x);
+
+      if (overlayEl) overlayEl.style.display = "";
+      if (vlineEl) {
+        vlineEl.setAttribute("x1", px.toFixed(1));
+        vlineEl.setAttribute("x2", px.toFixed(1));
+      }
+      if (xpillG) {
+        const pillX = Math.max(32, Math.min(W - 32, px));
+        xpillG.setAttribute("transform", `translate(${pillX.toFixed(1)}, 4)`);
+      }
+      if (xpillTxt) xpillTxt.textContent = `x=${num(s.x, 2)}m`;
+
+      // Move curve marker dots
+      if (showUls) {
+        const dVu = document.getElementById("b_dot_v_uls");
+        const dMp = document.getElementById("b_dot_m_uls_pos");
+        const dMn = document.getElementById("b_dot_m_uls_neg");
+        if (dVu) { dVu.setAttribute("cx", px.toFixed(1)); dVu.setAttribute("cy", syV_uls(s.ulsV).toFixed(1)); }
+        if (dMp) { dMp.setAttribute("cx", px.toFixed(1)); dMp.setAttribute("cy", syM_uls(s.ulsMPos).toFixed(1)); }
+        if (dMn) {
+          if (analysis.patternCount > 1 && Math.abs(s.ulsMPos - s.ulsMNeg) > 0.2) {
+            dMn.style.display = "";
+            dMn.setAttribute("cx", px.toFixed(1));
+            dMn.setAttribute("cy", syM_uls(s.ulsMNeg).toFixed(1));
+          } else {
+            dMn.style.display = "none";
+          }
+        }
+      }
+      if (showSls) {
+        const dVs = document.getElementById("b_dot_v_sls");
+        const dMc = document.getElementById("b_dot_m_sls_char");
+        const dMq = document.getElementById("b_dot_m_sls_qp");
+        if (dVs) { dVs.setAttribute("cx", px.toFixed(1)); dVs.setAttribute("cy", syV_sls(s.slsCharV).toFixed(1)); }
+        if (dMc) { dMc.setAttribute("cx", px.toFixed(1)); dMc.setAttribute("cy", syM_sls(s.slsCharM).toFixed(1)); }
+        if (dMq) { dMq.setAttribute("cx", px.toFixed(1)); dMq.setAttribute("cy", syM_sls(s.slsQpM).toFixed(1)); }
+      }
+
+      const spanTag = spans.length > 1
+        ? (en ? `Span ${s.spanIdx + 1} · a=${num(s.aLocal, 2)}m` : `第 ${s.spanIdx + 1} 跨 · a=${num(s.aLocal, 2)}m`)
+        : "";
+      const hasEnvSplit = analysis.patternCount > 1 && Math.abs(s.ulsMPos - s.ulsMNeg) > 0.2;
+      const ulsMStr = hasEnvSplit
+        ? `${fmtSigned(s.ulsMPos, 1)} / ${fmtSigned(s.ulsMNeg, 1)} kNm`
+        : `${fmtSigned(s.ulsMPos, 1)} kNm`;
+      const ulsVStr = fmtShear(s.ulsV, s.ulsVL, s.ulsVR, s.ulsVJump);
+      const slsVStr = fmtShear(s.slsCharV, s.slsCharVL, s.slsCharVR, s.slsCharVJump);
+      const slsQpVStr = fmtShear(s.slsQpV, s.slsQpVL, s.slsQpVR, s.slsQpVJump);
+
+      // Update Pinned Top Live Bar
+      if (barEl) {
+        const ulsChip = showUls
+          ? `<span class="px-2 py-0.5 rounded-md bg-indigo-100/90 text-indigo-900 font-mono font-bold">ULS: V=${ulsVStr} · M=${ulsMStr}</span>`
+          : "";
+        const slsChip = showSls
+          ? `<span class="px-2 py-0.5 rounded-md bg-emerald-100/90 text-emerald-900 font-mono font-bold">SLS: V=${slsVStr} · M(Char)=${fmtSigned(s.slsCharM, 1)} · M(QP)=${fmtSigned(s.slsQpM, 1)} kNm</span>`
+          : "";
+        barEl.innerHTML = `
+          <div class="flex flex-wrap items-center gap-1.5 w-full">
+            <span class="px-2 py-0.5 rounded-md bg-slate-800 text-white font-mono font-bold">${isPinned ? "📌 " : ""}x = ${num(s.x, 2)} m${snapLabel ? ` (${snapLabel})` : ""}</span>
+            ${spanTag ? `<span class="text-[10.5px] text-slate-500 font-mono">${spanTag}</span>` : ""}
+            ${ulsChip}
+            ${slsChip}
+          </div>
+        `;
+      }
+
+      // Update Floating Tooltip
+      if (tipEl && wrapEl) {
+        const xFrac = px / W;
+        const placeLeft = xFrac > 0.56;
+        const leftPct = placeLeft ? Math.max(2, (xFrac * 100) - 46) : Math.min(54, (xFrac * 100) + 2.5);
+        const topPct = Math.max(4, Math.min(62, (clientYRelFrac || 0.25) * 100 - 8));
+        tipEl.style.left = `${leftPct.toFixed(1)}%`;
+        tipEl.style.top = `${topPct.toFixed(1)}%`;
+        tipEl.classList.remove("hidden");
+
+        const capLine = (s.muPos !== null && s.muNeg !== null)
+          ? `<div class="text-[10px] text-emerald-300 font-mono pt-0.5">${en ? "Cap" : "實配承載"}: +${num(s.muPos, 1)} / -${num(s.muNeg, 1)} kNm</div>`
+          : "";
+
+        tipEl.innerHTML = `
+          <div class="flex items-center justify-between gap-2 pb-1 mb-1 border-b border-slate-700/80">
+            <span class="font-mono font-extrabold text-amber-300">${isPinned ? "📌 " : ""}x = ${num(s.x, 2)} m</span>
+            <span class="text-[10px] text-slate-300">${snapLabel || spanTag || (en ? "Click to pin" : "點擊鎖定")}</span>
+          </div>
+          ${showUls ? `
+            <div class="space-y-0.5 ${showSls ? "pb-1.5 mb-1.5 border-b border-slate-700/80" : ""}">
+              <div class="text-[10px] font-bold text-indigo-300 uppercase tracking-wide">${en ? "⚡ ULS (1.4D + 1.6L)" : "⚡ ULS 極限狀態 (1.4D+1.6L)"}</div>
+              <div class="flex justify-between gap-2 font-mono"><span class="text-slate-300">${en ? "Shear V" : "剪力 V"}:</span><strong class="text-sky-300">${ulsVStr}</strong></div>
+              ${analysis.patternCount > 1 && Math.abs(s.ulsVMax - s.ulsVMin) > 0.2 ? `<div class="flex justify-between gap-2 font-mono text-[10px]"><span class="text-slate-400">${en ? "V Env." : "剪力包絡"}:</span><span class="text-sky-200">${fmtSigned(s.ulsVMax, 1)} / ${fmtSigned(s.ulsVMin, 1)} kN</span></div>` : ""}
+              <div class="flex justify-between gap-2 font-mono"><span class="text-slate-300">${en ? "Moment M" : "彎矩 M"}:</span><strong class="text-indigo-200">${ulsMStr}</strong></div>
+              ${capLine}
+            </div>
+          ` : ""}
+          ${showSls ? `
+            <div class="space-y-0.5">
+              <div class="text-[10px] font-bold text-emerald-300 uppercase tracking-wide">${en ? `📐 SLS (Char. &amp; QP ψ₂=${num(psi2, 2)})` : `📐 SLS 正常使用 (ψ₂=${num(psi2, 2)})`}</div>
+              <div class="flex justify-between gap-2 font-mono"><span class="text-slate-300">${en ? "V (Char)" : "特徵剪力"}:</span><strong class="text-emerald-300">${slsVStr}</strong></div>
+              <div class="flex justify-between gap-2 font-mono text-[10px]"><span class="text-slate-400">${en ? "V (QP)" : "準永久剪力"}:</span><span class="text-teal-200">${slsQpVStr}</span></div>
+              <div class="flex justify-between gap-2 font-mono"><span class="text-slate-300">${en ? "M (Char)" : "特徵彎矩"}:</span><strong class="text-emerald-200">${fmtSigned(s.slsCharM, 1)} kNm</strong></div>
+              <div class="flex justify-between gap-2 font-mono"><span class="text-slate-300">${en ? "M (QP)" : "準永久彎矩"}:</span><strong class="text-teal-200">${fmtSigned(s.slsQpM, 1)} kNm</strong></div>
+            </div>
+          ` : ""}
+        `;
+      }
+    }
+
+    function hideHover() {
+      if (pinnedX !== null) return;
+      if (overlayEl) overlayEl.style.display = "none";
+      if (tipEl) tipEl.classList.add("hidden");
+      if (barEl) barEl.innerHTML = idleBarHtml;
+    }
+
+    function clientToBeamX(ev) {
+      if (typeof svgEl.getBoundingClientRect !== "function") return null;
+      const rect = svgEl.getBoundingClientRect();
+      if (!rect || rect.width <= 1) return null;
+      const clientX = (ev.touches && ev.touches[0]) ? ev.touches[0].clientX : ev.clientX;
+      const clientY = (ev.touches && ev.touches[0]) ? ev.touches[0].clientY : ev.clientY;
+      const svgX = ((clientX - rect.left) / rect.width) * W;
+      const x = ((svgX - padL) / iw) * Ltot;
+      const yFrac = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+      return { x: Math.min(Ltot, Math.max(0, x)), yFrac };
+    }
+
+    const onMove = (ev) => {
+      if (pinnedX !== null) return;
+      const pt = clientToBeamX(ev);
+      if (!pt) return;
+      renderAtX(pt.x, pt.yFrac, false);
+    };
+
+    hitEl.addEventListener("mousemove", onMove);
+    hitEl.addEventListener("pointermove", onMove);
+    hitEl.addEventListener("touchstart", (ev) => {
+      const pt = clientToBeamX(ev);
+      if (pt) renderAtX(pt.x, pt.yFrac, false);
+    }, { passive: true });
+    hitEl.addEventListener("touchmove", (ev) => {
+      const pt = clientToBeamX(ev);
+      if (pt) renderAtX(pt.x, pt.yFrac, false);
+    }, { passive: true });
+    hitEl.addEventListener("mouseleave", hideHover);
+    hitEl.addEventListener("pointerleave", hideHover);
+    hitEl.addEventListener("click", (ev) => {
+      const pt = clientToBeamX(ev);
+      if (!pt) return;
+      if (pinnedX !== null) {
+        pinnedX = null;
+        renderAtX(pt.x, pt.yFrac, false);
+      } else {
+        pinnedX = pt.x;
+        renderAtX(pt.x, pt.yFrac, true);
+      }
+    });
   }
 
   // ==================== BEAM 9-ZONE REBAR & SHEAR LINK ENGINE (ArchSD Drafting Manual p.8.5–8.9) ====================
@@ -9591,6 +10114,7 @@ window.RC_CALCULATORS = (function () {
     const L = (zh, enTxt) => (en ? enTxt : zh);
 
     let beamMode = "load"; // "load" | "direct"
+    let diagramMode = "split"; // "split" | "uls" | "sls"
     let extraLoads = [
       { id: 1, type: "point", gk: 25, qk: 15, x: 3.0 }
     ];
@@ -10417,6 +10941,7 @@ window.RC_CALCULATORS = (function () {
       let M = 0, V = 0, Lspan = 6.0, basicLD = 26, isCant = false;
       let M_for_defl = 0;
       let analysisHtml = "";
+      let diagMeta = null;
       let dualZoneHtml = "";
       let evalActive = null;
       let activeZones = null;
@@ -10675,8 +11200,10 @@ window.RC_CALCULATORS = (function () {
         };
 
         const rangeTagStr = isFullLineRange ? "" : ` (${num(lrStart, 1)}–${num(lrEnd, 1)}m)`;
+        const diagPack = renderBeamDiagramsSvg(sys, spans, analysis, swUsed, sdlFull, llFull, extraLoads, allCapSegments, activeSpanRange, lineRange, psi2, diagramMode);
+        diagMeta = diagPack.meta;
         analysisHtml = `
-          ${renderBeamDiagramsSvg(sys, spans, analysis, swUsed, sdlFull, llFull, extraLoads, allCapSegments, activeSpanRange, lineRange)}
+          ${diagPack.html}
 
           <!-- ULS 與 SLS 內力分析匯總卡 -->
           <div class="bg-white border border-blue-200 rounded-2xl p-4 sm:p-5 shadow-2xs space-y-3 text-xs">
@@ -11089,6 +11616,14 @@ window.RC_CALCULATORS = (function () {
         ${analysisHtml}
         ${redistWarn ? `<div class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-medium">${redistWarn}</div>` : ""}
       `);
+      if (beamMode === "load" && diagMeta) {
+        attachBeamDiagramInteractivity(diagMeta, (nextMode) => {
+          if (nextMode !== diagramMode) {
+            diagramMode = nextMode;
+            recalc(true);
+          }
+        });
+      }
 
       // Render Elevation Rebar SVG + 9-Zone Table (Load Mode) + Detailed Cards 1–3
       const elevationAndTableHtml = (beamMode === "load" && evalActive && activeZones)
@@ -11347,6 +11882,7 @@ window.RC_CALCULATORS = (function () {
       const st = CALC_STATE.beam;
       restoreDomFields(mountEl, st.fields);
       if (st.beamMode === "direct" || st.beamMode === "load") beamMode = st.beamMode;
+      if (st.diagramMode === "split" || st.diagramMode === "uls" || st.diagramMode === "sls") diagramMode = st.diagramMode;
       if (Array.isArray(st.extraLoads)) extraLoads = JSON.parse(JSON.stringify(st.extraLoads));
       if (Number.isFinite(st.nextLoadId)) nextLoadId = st.nextLoadId;
       if (Number.isFinite(st.activeSpanIdx)) activeSpanIdx = st.activeSpanIdx;
@@ -11360,6 +11896,7 @@ window.RC_CALCULATORS = (function () {
       CALC_STATE.beam = {
         fields: captureDomFields(mountEl),
         beamMode,
+        diagramMode,
         extraLoads: JSON.parse(JSON.stringify(extraLoads)),
         nextLoadId,
         activeSpanIdx,
