@@ -14611,10 +14611,1250 @@ window.RC_CALCULATORS = (function () {
     recalc();
   }
 
-  // ==================== 3. COLUMN CALCULATOR (HA Manual Sec. 5.0) ====================
+  // ==================== OASYS ADSEC-STYLE 2D RC SECTION & REBAR ENGINE (CoP 2013 Fig. 3.8 / 6.1 / 3.9) ====================
+  function buildAdSecGeometry(sec) {
+    const shape = sec.shape || "rect";
+    const B = Math.max(150, Number(sec.B) || 400);
+    const H = Math.max(150, Number(sec.H) || 550);
+    const D = Math.max(200, Number(sec.D) || 800);
+    const tw = Math.min(B - 50, Math.max(120, Number(sec.tw) || 300));
+    const tf = Math.min(H - 50, Math.max(120, Number(sec.tf) || 300));
+
+    let rects = [];
+    let outline = [];
+    let wBox = B, hBox = H;
+    let fibers = [];
+    let Ag = 0, Cx = 0, Cy = 0, Ixx = 0, Iyy = 0;
+
+    if (shape === "circle") {
+      wBox = D;
+      hBox = D;
+      const R = D / 2;
+      Cx = R;
+      Cy = R;
+      Ag = Math.PI * R * R;
+      Ixx = (Math.PI * Math.pow(D, 4)) / 64;
+      Iyy = Ixx;
+      // 36-vertex circle outline & 28x28 clipped fiber mesh normalized to exact area
+      for (let i = 0; i < 48; i++) {
+        const ang = (2 * Math.PI * i) / 48;
+        outline.push([R + R * Math.cos(ang), R + R * Math.sin(ang)]);
+      }
+      const N = 28;
+      const step = D / N;
+      let sumA = 0;
+      const rawFib = [];
+      for (let ix = 0; ix < N; ix++) {
+        const fx = (ix + 0.5) * step;
+        for (let iy = 0; iy < N; iy++) {
+          const fy = (iy + 0.5) * step;
+          if ((fx - R) * (fx - R) + (fy - R) * (fy - R) <= R * R) {
+            rawFib.push({ x: fx - Cx, y: fy - Cy, dA: step * step });
+            sumA += step * step;
+          }
+        }
+      }
+      const scaleA = Ag / Math.max(1, sumA);
+      fibers = rawFib.map(f => ({ x: f.x, y: f.y, dA: f.dA * scaleA }));
+    } else {
+      if (shape === "rect") {
+        rects = [{ x: 0, y: 0, w: B, h: H }];
+        outline = [[0, 0], [B, 0], [B, H], [0, H]];
+      } else if (shape === "lshape") {
+        // Vertical web (left) + bottom horizontal flange (right)
+        rects = [
+          { x: 0, y: 0, w: tw, h: H },
+          { x: tw, y: 0, w: B - tw, h: tf }
+        ];
+        outline = [[0, 0], [B, 0], [B, tf], [tw, tf], [tw, H], [0, H]];
+      } else if (shape === "tshape") {
+        // Top flange + centered vertical web
+        const wx = (B - tw) / 2;
+        rects = [
+          { x: 0, y: H - tf, w: B, h: tf },
+          { x: wx, y: 0, w: tw, h: H - tf }
+        ];
+        outline = [[wx, 0], [wx + tw, 0], [wx + tw, H - tf], [B, H - tf], [B, H], [0, H], [0, H - tf], [wx, H - tf]];
+      } else {
+        // cshape: bottom web + left wing + right wing (U / C Core Wall)
+        const twC = Math.min(Math.floor((B - 80) / 2), Math.max(120, Number(sec.tw) || 300));
+        rects = [
+          { x: 0, y: 0, w: B, h: tf },
+          { x: 0, y: tf, w: twC, h: H - tf },
+          { x: B - twC, y: tf, w: twC, h: H - tf }
+        ];
+        outline = [[0, 0], [B, 0], [B, H], [B - twC, H], [B - twC, tf], [twC, tf], [twC, H], [0, H]];
+      }
+
+      // Exact Ag, Centroid (Cx, Cy), Ixx, Iyy from sub-rectangles
+      let sumAx = 0, sumAy = 0;
+      rects.forEach(r => {
+        const a = r.w * r.h;
+        Ag += a;
+        sumAx += a * (r.x + r.w / 2);
+        sumAy += a * (r.y + r.h / 2);
+      });
+      Cx = sumAx / Math.max(1, Ag);
+      Cy = sumAy / Math.max(1, Ag);
+      rects.forEach(r => {
+        const a = r.w * r.h;
+        const rcx = r.x + r.w / 2;
+        const rcy = r.y + r.h / 2;
+        Ixx += (r.w * Math.pow(r.h, 3)) / 12 + a * Math.pow(rcy - Cy, 2);
+        Iyy += (r.h * Math.pow(r.w, 3)) / 12 + a * Math.pow(rcx - Cx, 2);
+      });
+
+      // Discretize each rectangle proportionally into ~600 total exact fibers
+      const targetFib = 620;
+      rects.forEach(r => {
+        const frac = (r.w * r.h) / Math.max(1, Ag);
+        const nRect = Math.max(36, Math.round(targetFib * frac));
+        const asp = r.w / Math.max(1, r.h);
+        const nx = Math.max(4, Math.min(48, Math.round(Math.sqrt(nRect * asp))));
+        const ny = Math.max(4, Math.min(48, Math.round(nRect / nx)));
+        const dx = r.w / nx;
+        const dy = r.h / ny;
+        const dA = dx * dy;
+        for (let ix = 0; ix < nx; ix++) {
+          const fx = r.x + (ix + 0.5) * dx - Cx;
+          for (let iy = 0; iy < ny; iy++) {
+            const fy = r.y + (iy + 0.5) * dy - Cy;
+            fibers.push({ x: fx, y: fy, dA });
+          }
+        }
+      });
+    }
+
+    const hullPts = outline.map(pt => ({ x: pt[0] - Cx, y: pt[1] - Cy }));
+    const isInside = (px, py) => {
+      if (shape === "circle") {
+        const R = D / 2;
+        return (px - R) * (px - R) + (py - R) * (py - R) <= R * R + 1e-3;
+      }
+      return rects.some(r => px >= r.x - 1e-3 && px <= r.x + r.w + 1e-3 && py >= r.y - 1e-3 && py <= r.y + r.h + 1e-3);
+    };
+
+    return { shape, B: wBox, H: hBox, D, tw, tf, rects, outline, hullPts, fibers, Ag, Cx, Cy, Ixx, Iyy, isInside };
+  }
+
+  function expandAdSecBars(sec, geom, groups) {
+    const cov = Math.max(15, Number(sec.cov) || 35);
+    const linkDia = Math.max(6, Number(sec.linkDia) || 10);
+    const rawBars = [];
+
+    const pushLine = (x1, y1, x2, y2, n, dia, gid, gtype) => {
+      const cnt = Math.max(1, Math.round(n));
+      if (cnt === 1) {
+        rawBars.push({ x: (x1 + x2) / 2, y: (y1 + y2) / 2, dia, gid, gtype });
+      } else {
+        for (let i = 0; i < cnt; i++) {
+          const t = i / (cnt - 1);
+          rawBars.push({ x: x1 + t * (x2 - x1), y: y1 + t * (y2 - y1), dia, gid, gtype });
+        }
+      }
+    };
+
+    (groups || []).forEach(g => {
+      const dia = Number(g.dia) || 25;
+      const off = cov + linkDia + dia / 2;
+      if (g.type === "perimeter") {
+        if (geom.shape === "circle") {
+          const n = Math.max(4, Math.round(Number(g.n) || 12));
+          const R = Math.max(20, geom.D / 2 - off);
+          for (let i = 0; i < n; i++) {
+            const ang = (2 * Math.PI * i) / n;
+            rawBars.push({ x: geom.D / 2 + R * Math.cos(ang), y: geom.D / 2 + R * Math.sin(ang), dia, gid: g.id, gtype: g.type });
+          }
+        } else if (geom.shape === "rect") {
+          const nx = Math.max(2, Math.round(Number(g.nx) || 3));
+          const ny = Math.max(2, Math.round(Number(g.ny) || 3));
+          const xL = Math.min(geom.B / 2, off), xR = Math.max(geom.B / 2, geom.B - off);
+          const yB = Math.min(geom.H / 2, off), yT = Math.max(geom.H / 2, geom.H - off);
+          pushLine(xL, yB, xR, yB, nx, dia, g.id, g.type);
+          pushLine(xL, yT, xR, yT, nx, dia, g.id, g.type);
+          if (ny > 2) {
+            for (let j = 1; j < ny - 1; j++) {
+              const t = j / (ny - 1);
+              const yj = yB + t * (yT - yB);
+              rawBars.push({ x: xL, y: yj, dia, gid: g.id, gtype: g.type });
+              rawBars.push({ x: xR, y: yj, dia, gid: g.id, gtype: g.type });
+            }
+          }
+        } else {
+          // L / T / C shapes: clean double-face perimeter bars along every panel leg at spacing sp (mm)
+          const sp = Math.max(75, Math.min(400, Number(g.sp) || 150));
+          const panelBars = [];
+          const addPanel = (x1, y1, x2, y2) => {
+            const w = x2 - x1, h = y2 - y1;
+            const px1 = x1 + off, px2 = x2 - off;
+            const py1 = y1 + off, py2 = y2 - off;
+            if (px2 < px1 || py2 < py1) return;
+            const nx = Math.max(2, Math.ceil((px2 - px1) / sp) + 1);
+            const ny = Math.max(2, Math.ceil((py2 - py1) / sp) + 1);
+            const addPt = (bx, by) => {
+              if (!panelBars.some(p => Math.hypot(p.x - bx, p.y - by) < Math.max(dia * 1.1, 35))) {
+                panelBars.push({ x: bx, y: by, dia, gid: g.id, gtype: g.type });
+              }
+            };
+            for (let i = 0; i < nx; i++) {
+              const bx = px1 + (nx > 1 ? (i / (nx - 1)) * (px2 - px1) : 0);
+              addPt(bx, py1);
+              addPt(bx, py2);
+            }
+            for (let j = 1; j < ny - 1; j++) {
+              const by = py1 + (j / (ny - 1)) * (py2 - py1);
+              addPt(px1, by);
+              addPt(px2, by);
+            }
+          };
+          if (geom.shape === "lshape") {
+            addPanel(0, 0, geom.tw, geom.H);
+            addPanel(0, 0, geom.B, geom.tf);
+          } else if (geom.shape === "tshape") {
+            addPanel(0, geom.H - geom.tf, geom.B, geom.H);
+            const wx = (geom.B - geom.tw) / 2;
+            addPanel(wx, 0, wx + geom.tw, geom.H);
+          } else {
+            const twC = Math.min(Math.floor((geom.B - 80) / 2), geom.tw);
+            addPanel(0, 0, geom.B, geom.tf);
+            addPanel(0, 0, twC, geom.H);
+            addPanel(geom.B - twC, 0, geom.B, geom.H);
+          }
+          panelBars.forEach(p => rawBars.push(p));
+        }
+      } else if (g.type === "line") {
+        pushLine(Number(g.x1) || 0, Number(g.y1) || 0, Number(g.x2) || 0, Number(g.y2) || 0, Number(g.n) || 3, dia, g.id, g.type);
+      } else if (g.type === "cbe") {
+        // Confined Boundary Element (End-zone twin-layer concentration for shear walls / columns)
+        const side = g.side || "both_x";
+        const zoneLen = Math.max(150, Number(g.len) || 500);
+        const nFace = Math.max(2, Math.round(Number(g.nFace) || 4));
+        const yB = Math.min(geom.H / 2, off), yT = Math.max(geom.H / 2, geom.H - off);
+        const xL = Math.min(geom.B / 2, off), xR = Math.max(geom.B / 2, geom.B - off);
+        if (side === "both_x" || side === "left") {
+          const xEnd = Math.min(xR, xL + zoneLen - off);
+          pushLine(xL, yB, xEnd, yB, nFace, dia, g.id, g.type);
+          pushLine(xL, yT, xEnd, yT, nFace, dia, g.id, g.type);
+        }
+        if (side === "both_x" || side === "right") {
+          const xStart = Math.max(xL, xR - zoneLen + off);
+          pushLine(xStart, yB, xR, yB, nFace, dia, g.id, g.type);
+          pushLine(xStart, yT, xR, yT, nFace, dia, g.id, g.type);
+        }
+        if (side === "both_y") {
+          const yBotEnd = Math.min(yT, yB + zoneLen - off);
+          const yTopStart = Math.max(yB, yT - zoneLen + off);
+          pushLine(xL, yB, xL, yBotEnd, nFace, dia, g.id, g.type);
+          pushLine(xR, yB, xR, yBotEnd, nFace, dia, g.id, g.type);
+          pushLine(xL, yTopStart, xL, yT, nFace, dia, g.id, g.type);
+          pushLine(xR, yTopStart, xR, yT, nFace, dia, g.id, g.type);
+        }
+      } else if (g.type === "single") {
+        rawBars.push({ x: Number(g.x) || 0, y: Number(g.y) || 0, dia, gid: g.id, gtype: g.type });
+      }
+    });
+
+    // Deduplicate identical-location bars (keep larger diameter if two groups place a bar at the exact same spot)
+    const bars = [];
+    rawBars.forEach(b => {
+      const existing = bars.find(eb => Math.hypot(eb.x - b.x, eb.y - b.y) < 12);
+      if (existing) {
+        if (b.dia > existing.dia) {
+          existing.dia = b.dia;
+          existing.area = BAR_AREA[b.dia] || (Math.PI * b.dia * b.dia / 4);
+          existing.gid = b.gid;
+          existing.gtype = b.gtype;
+        }
+      } else {
+        const area = BAR_AREA[b.dia] || (Math.PI * b.dia * b.dia / 4);
+        const inside = geom.isInside(b.x, b.y);
+        bars.push({
+          idx: bars.length,
+          x: b.x, y: b.y,
+          xc: b.x - geom.Cx, yc: b.y - geom.Cy,
+          dia: b.dia, area, gid: b.gid, gtype: b.gtype, inside
+        });
+      }
+    });
+
+    const Asc = bars.reduce((s, b) => s + b.area, 0);
+    const outCount = bars.filter(b => !b.inside).length;
+    const rhoPct = (Asc / Math.max(1, geom.Ag)) * 100;
+    const countByDia = {};
+    bars.forEach(b => { countByDia[b.dia] = (countByDia[b.dia] || 0) + 1; });
+    const summaryStr = Object.keys(countByDia)
+      .map(Number)
+      .sort((a, b) => b - a)
+      .map(d => `${countByDia[d]}T${d}`)
+      .join(" + ") || "0";
+
+    return { bars, Asc, rhoPct, outCount, summaryStr };
+  }
+
+  function solveAdSecSection(geom, barPack, fcu, fy, concreteModel, loads) {
+    const model = concreteModel === "fig61" ? "fig61" : "fig38";
+    const ecu = fcu <= 60 ? 0.0035 : 0.0035 - 0.00006 * Math.sqrt(Math.max(0, fcu - 60));
+    const lam = fcu <= 45 ? 0.90 : (fcu <= 70 ? 0.80 : 0.72);
+    const fcd38 = (0.67 / 1.5) * fcu; // Exact CoP 2013 Fig. 3.8 (0.4467 fcu)
+    const Ed38 = (3.46 * Math.sqrt(fcu / 1.5) + 3.21) * 1000;
+    const eps0 = (2 * fcd38) / Ed38;
+    const fcd61 = 0.45 * fcu;
+    const fyd = 0.87 * fy;
+    const Es = 200000;
+
+    const fibers = geom.fibers;
+    const hull = geom.hullPts;
+    const bars = barPack.bars;
+
+    const concStress = (eps, dc, xna) => {
+      if (model === "fig61") {
+        return dc < lam * xna ? fcd61 : 0;
+      }
+      if (eps <= 0) return 0;
+      if (eps >= eps0) return fcd38;
+      const r = 1 - eps / eps0;
+      return fcd38 * (1 - r * r);
+    };
+
+    const getBoundsAtTheta = (theta) => {
+      const ux = Math.sin(theta), uy = Math.cos(theta);
+      let pMax = -1e12, pMin = 1e12;
+      for (let i = 0; i < hull.length; i++) {
+        const p = hull[i].x * ux + hull[i].y * uy;
+        if (p > pMax) pMax = p;
+        if (p < pMin) pMin = p;
+      }
+      return { ux, uy, pMax, pMin, depth: Math.max(10, pMax - pMin) };
+    };
+
+    const evalState = (theta, xna, collectBars = false) => {
+      const { ux, uy, pMax } = getBoundsAtTheta(theta);
+      let N = 0, Mxx = 0, Myy = 0;
+      for (let i = 0; i < fibers.length; i++) {
+        const f = fibers[i];
+        const dc = pMax - (f.x * ux + f.y * uy);
+        const eps = xna > 1e-6 ? ecu * (1 - dc / xna) : -0.02;
+        const sc = concStress(eps, dc, xna);
+        if (sc > 0) {
+          const df = sc * f.dA;
+          N += df;
+          Mxx += df * f.y;
+          Myy += df * f.x;
+        }
+      }
+      const barStresses = collectBars ? [] : null;
+      for (let i = 0; i < bars.length; i++) {
+        const b = bars[i];
+        const dc = pMax - (b.xc * ux + b.yc * uy);
+        const eps = xna > 1e-6 ? ecu * (1 - dc / xna) : -0.02;
+        const sigS = Math.max(-fyd, Math.min(fyd, eps * Es));
+        const sigC = b.inside ? concStress(eps, dc, xna) : 0;
+        const df = b.area * (sigS - sigC);
+        N += df;
+        Mxx += df * b.yc;
+        Myy += df * b.xc;
+        if (collectBars) barStresses.push({ idx: b.idx, eps, sigS, yielded: Math.abs(sigS) >= fyd - 0.5 });
+      }
+      return { N: N / 1000, Mxx: Mxx / 1e6, Myy: Myy / 1e6, barStresses };
+    };
+
+    // Pure axial limits (CoP Eq. 6.50 exact!)
+    const pureComp = evalState(0, geom.H * 80);
+    const pureTens = evalState(0, 0.0001);
+    const Nuz = pureComp.N;
+    const Nt = pureTens.N;
+
+    // Build full uniaxial N-M interaction loop (+M and -M sides)
+    const buildUniaxialLoop = (thetaPos, thetaNeg, axisKey) => {
+      const xRatios = [0.001, 0.04, 0.08, 0.14, 0.22, 0.30, 0.38, 0.48, 0.58, 0.70, 0.85, 1.00, 1.20, 1.50, 2.20, 4.50, 40.0];
+      const dPos = getBoundsAtTheta(thetaPos).depth;
+      const dNeg = getBoundsAtTheta(thetaNeg).depth;
+      const posPts = xRatios.map(r => {
+        const st = evalState(thetaPos, r * dPos);
+        return { N: st.N, M: st[axisKey] };
+      });
+      const negPts = xRatios.slice().reverse().map(r => {
+        const st = evalState(thetaNeg, r * dNeg);
+        return { N: st.N, M: st[axisKey] };
+      });
+      return posPts.concat(negPts);
+    };
+
+    const curveNMx = buildUniaxialLoop(0, Math.PI, "Mxx");
+    const curveNMy = buildUniaxialLoop(Math.PI / 2, 1.5 * Math.PI, "Myy");
+
+    // Solve neutral axis depth xna for exact axial force N_target at angle theta
+    const solveAtThetaN = (theta, Ntarget) => {
+      const { depth } = getBoundsAtTheta(theta);
+      if (Ntarget > Nuz + 0.1 || Ntarget < Nt - 0.1) return null;
+      let lo = 0.0002 * depth, hi = 60 * depth;
+      for (let it = 0; it < 34; it++) {
+        const mid = 0.5 * (lo + hi);
+        if (evalState(theta, mid).N < Ntarget) lo = mid;
+        else hi = mid;
+      }
+      const xna = 0.5 * (lo + hi);
+      const st = evalState(theta, xna);
+      return { theta, xna, depth, N: st.N, Mxx: st.Mxx, Myy: st.Myy };
+    };
+
+    const Ndes = Number(loads.N) || 0;
+    const MxxDes = Number(loads.Mxx) || 0;
+    const MyyDes = Number(loads.Myy) || 0;
+    const axialWithin = Ndes <= Nuz + 0.5 && Ndes >= Nt - 0.5;
+
+    // Build Biaxial Mxx-Myy Contour at N = Ndes (36 angles around 360°)
+    const contour = [];
+    if (axialWithin) {
+      const nAng = 36;
+      for (let k = 0; k < nAng; k++) {
+        const th = (2 * Math.PI * k) / nAng;
+        const pt = solveAtThetaN(th, Ndes);
+        if (pt) contour.push(pt);
+      }
+    }
+
+    // Compute exact radial Utilization Ratio along design vector (MyyDes, MxxDes) & governing ULS NA state
+    const Mmag = Math.hypot(MxxDes, MyyDes);
+    let util = 9.99;
+    let capMxx = 0, capMyy = 0, capMag = 0;
+    let govTheta = 0, govXna = geom.H * 0.5, govState = null;
+
+    if (!axialWithin) {
+      util = Ndes >= 0 ? (Ndes / Math.max(1, Nuz)) : (Math.abs(Ndes) / Math.max(1, Math.abs(Nt)));
+      govTheta = Mmag > 1e-6 ? Math.atan2(MyyDes, MxxDes) : 0;
+      const bnd = getBoundsAtTheta(govTheta);
+      govXna = Ndes >= 0 ? bnd.depth * 2.0 : 0.01 * bnd.depth;
+      govState = evalState(govTheta, govXna, true);
+    } else if (Mmag < 1e-4) {
+      util = Ndes >= 0 ? (Ndes / Math.max(1, Nuz)) : (Math.abs(Ndes) / Math.max(1, Math.abs(Nt)));
+      govTheta = 0;
+      const sol0 = solveAtThetaN(0, Ndes);
+      govXna = sol0 ? sol0.xna : geom.H * 10;
+      govState = evalState(govTheta, govXna, true);
+      capMxx = sol0 ? sol0.Mxx : 0;
+      capMyy = sol0 ? sol0.Myy : 0;
+      capMag = Math.hypot(capMxx, capMyy);
+    } else if (contour.length >= 3) {
+      // Ray intersection from origin (0,0) in direction (ux = MyyDes/Mmag, uy = MxxDes/Mmag)
+      const dx = MyyDes / Mmag;
+      const dy = MxxDes / Mmag;
+      let bestT = -1;
+      let bestSegTheta = Math.atan2(MyyDes, MxxDes);
+      for (let i = 0; i < contour.length; i++) {
+        const p1 = contour[i];
+        const p2 = contour[(i + 1) % contour.length];
+        const sx = p2.Myy - p1.Myy;
+        const sy = p2.Mxx - p1.Mxx;
+        const denom = dx * sy - dy * sx;
+        if (Math.abs(denom) < 1e-10) continue;
+        const t = (p1.Myy * sy - p1.Mxx * sx) / denom;
+        const u = (p1.Myy * dy - p1.Mxx * dx) / denom;
+        if (t >= 0 && u >= -1e-6 && u <= 1 + 1e-6) {
+          if (t > bestT) {
+            bestT = t;
+            // Interpolate theta circularly
+            let dTh = p2.theta - p1.theta;
+            if (dTh < -Math.PI) dTh += 2 * Math.PI;
+            if (dTh > Math.PI) dTh -= 2 * Math.PI;
+            bestSegTheta = p1.theta + Math.max(0, Math.min(1, u)) * dTh;
+          }
+        }
+      }
+      if (bestT > 1e-6) {
+        capMag = bestT;
+        capMyy = bestT * dx;
+        capMxx = bestT * dy;
+        util = Mmag / capMag;
+        govTheta = bestSegTheta;
+        const refined = solveAtThetaN(govTheta, Ndes);
+        govXna = refined ? refined.xna : geom.H * 0.5;
+        govState = evalState(govTheta, govXna, true);
+      }
+    }
+
+    const govBounds = getBoundsAtTheta(govTheta);
+    let maxCompSig = 0, maxTensSig = 0;
+    if (govState && govState.barStresses) {
+      govState.barStresses.forEach(bs => {
+        if (bs.sigS > maxCompSig) maxCompSig = bs.sigS;
+        if (bs.sigS < maxTensSig) maxTensSig = bs.sigS;
+      });
+    }
+
+    return {
+      model, ecu, fcd: model === "fig61" ? fcd61 : fcd38,
+      Nuz, Nt, axialWithin,
+      Ndes, MxxDes, MyyDes, Mmag,
+      capMxx, capMyy, capMag, util,
+      pass: axialWithin && util <= 1.0005 && barPack.outCount === 0,
+      curveNMx, curveNMy, contour,
+      govTheta, govXna, govBounds, govState,
+      maxCompSig, maxTensSig
+    };
+  }
+
+  function renderAdSecCrossSectionSvg(kind, geom, barPack, res, clickAddActive) {
+    const en = currentLang === "en";
+    const W = 380, H = 315;
+    const padL = 52, padR = 44, padT = 36, padB = 46;
+    const iw = W - padL - padR, ih = H - padT - padB;
+    const sc = Math.min(iw / Math.max(100, geom.B), ih / Math.max(100, geom.H));
+    const drawW = geom.B * sc, drawH = geom.H * sc;
+    const ox = padL + (iw - drawW) / 2;
+    const oy = padT + (ih - drawH) / 2;
+    // Map section (x right 0..B, y UP 0..H) to SVG (svgX right, svgY down)
+    const sx = x => ox + x * sc;
+    const sy = y => oy + drawH - y * sc;
+
+    const clipId = `adsec_${kind}_clip`;
+    let shapeEl = "";
+    if (geom.shape === "circle") {
+      shapeEl = `<circle cx="${sx(geom.D / 2).toFixed(1)}" cy="${sy(geom.D / 2).toFixed(1)}" r="${(geom.D / 2 * sc).toFixed(1)}"/>`;
+    } else {
+      const pts = geom.outline.map(p => `${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`).join(" ");
+      shapeEl = `<polygon points="${pts}"/>`;
+    }
+
+    // Exact ULS Neutral Axis & Shaded Compression Zone via SVG clipPath + rotated half-plane!
+    let naSvg = "";
+    if (res && res.govBounds) {
+      const { ux, uy, pMax } = res.govBounds;
+      const pNa = pMax - res.govXna; // projection value at neutral axis (relative to centroid)
+      // Center of NA line in section coords: (Cx + pNa*ux, Cy + pNa*uy), tangent vector (-uy, ux)
+      const nax0 = geom.Cx + pNa * ux;
+      const nay0 = geom.Cy + pNa * uy;
+      const tx = -uy, ty = ux;
+      const big = Math.max(geom.B, geom.H) * 2.5;
+      // 4 corners of the compressed half-plane (p >= pNa -> along +u direction)
+      const c1 = [nax0 - tx * big, nay0 - ty * big];
+      const c2 = [nax0 + tx * big, nay0 + ty * big];
+      const c3 = [c2[0] + ux * big, c2[1] + uy * big];
+      const c4 = [c1[0] + ux * big, c1[1] + uy * big];
+      const compPoly = [c1, c2, c3, c4].map(p => `${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`).join(" ");
+      // Visible NA line clipped near section bounding box
+      const l1 = [nax0 - tx * (Math.max(geom.B, geom.H) * 0.85), nay0 - ty * (Math.max(geom.B, geom.H) * 0.85)];
+      const l2 = [nax0 + tx * (Math.max(geom.B, geom.H) * 0.85), nay0 + ty * (Math.max(geom.B, geom.H) * 0.85)];
+      const naVisible = res.govXna < res.govBounds.depth * 1.15;
+      naSvg = `
+        <polygon points="${compPoly}" fill="#3b82f6" fill-opacity="0.20" clip-path="url(#${clipId})"/>
+        ${naVisible ? `
+          <line x1="${sx(l1[0]).toFixed(1)}" y1="${sy(l1[1]).toFixed(1)}" x2="${sx(l2[0]).toFixed(1)}" y2="${sy(l2[1]).toFixed(1)}" stroke="#dc2626" stroke-width="1.6" stroke-dasharray="5,3" clip-path="url(#${clipId})"/>
+          <text x="${sx(geom.Cx).toFixed(1)}" y="${(oy - 10).toFixed(1)}" text-anchor="middle" font-size="8.5" font-weight="bold" fill="#dc2626">NA: x = ${num(res.govXna, 0)} mm (θ=${num((res.govTheta * 180 / Math.PI + 360) % 360, 0)}°)</text>
+        ` : `<text x="${sx(geom.Cx).toFixed(1)}" y="${(oy - 10).toFixed(1)}" text-anchor="middle" font-size="8.5" font-weight="bold" fill="#1d4ed8">${en ? "Full Section in Compression" : "全截面受壓（中性軸在截面外）"}</text>`}
+      `;
+    }
+
+    // Stress-colored rebars
+    const stressMap = {};
+    if (res && res.govState && res.govState.barStresses) {
+      res.govState.barStresses.forEach(bs => { stressMap[bs.idx] = bs; });
+    }
+    const barsSvg = barPack.bars.map(b => {
+      const st = stressMap[b.idx];
+      const rDraw = Math.max(3.2, Math.min(8.5, (b.dia / 2) * sc));
+      let fill = "#334155";
+      if (!b.inside) fill = "#f59e0b";
+      else if (st) fill = st.sigS > 20 ? "#1d4ed8" : (st.sigS < -20 ? "#dc2626" : "#475569");
+      const stroke = !b.inside ? "#b45309" : (st && st.yielded ? "#facc15" : "#ffffff");
+      const sw = (st && st.yielded) ? 1.8 : 1.0;
+      const tipTxt = `T${b.dia} (${num(b.x, 0)}, ${num(b.y, 0)} mm)${st ? ` | σs=${num(st.sigS, 0)} MPa${st.yielded ? " [Yield]" : ""}` : ""}${!b.inside ? " [OUTSIDE!]" : ""}`;
+      return `<circle cx="${sx(b.x).toFixed(1)}" cy="${sy(b.y).toFixed(1)}" r="${rDraw.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" data-adsec-bar-gid="${b.gid}" data-adsec-bar-type="${b.gtype}" style="${clickAddActive && b.gtype === "single" ? "cursor:pointer;" : ""}"><title>${tipTxt}</title></circle>`;
+    }).join("");
+
+    // Centroid crosshair & axes
+    const cxSvg = sx(geom.Cx).toFixed(1);
+    const cySvg = sy(geom.Cy).toFixed(1);
+
+    const html = `
+      <div class="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-1.5">
+        <div class="flex flex-wrap items-center justify-between gap-1.5">
+          <span class="text-[11px] font-extrabold text-slate-800">${en ? "2D Cross-Section, Rebar Layout &amp; ULS Neutral Axis" : "2D 截面配筋詳圖與 ULS 受壓區／中性軸（AdSec 視圖）"}</span>
+          <span class="text-[10px] font-mono text-slate-600">${barPack.summaryStr} (${barPack.bars.length} ${en ? "bars" : "枝"}, ρ=${num(barPack.rhoPct, 2)}%)</span>
+        </div>
+        <svg id="adsec_${kind}_secsvg" viewBox="0 0 ${W} ${H}" class="w-full max-w-[400px] mx-auto block bg-white rounded-lg border ${clickAddActive ? "border-indigo-400 ring-2 ring-indigo-200 cursor-crosshair" : "border-slate-200"}">
+          <defs><clipPath id="${clipId}">${shapeEl}</clipPath></defs>
+
+          <!-- Concrete Section Body -->
+          <g fill="#f1f5f9" stroke="#0f172a" stroke-width="1.8">${shapeEl}</g>
+
+          <!-- Shaded ULS Compression Zone & Neutral Axis -->
+          ${naSvg}
+
+          <!-- Centroid Axes X & Y -->
+          <line x1="${(ox - 16).toFixed(1)}" y1="${cySvg}" x2="${(ox + drawW + 18).toFixed(1)}" y2="${cySvg}" stroke="#94a3b8" stroke-width="0.9" stroke-dasharray="3,2"/>
+          <text x="${(ox + drawW + 21).toFixed(1)}" y="${(Number(cySvg) + 3).toFixed(1)}" font-size="8.5" font-weight="bold" fill="#64748b">X (Mxx)</text>
+          <line x1="${cxSvg}" y1="${(oy - 4).toFixed(1)}" x2="${cxSvg}" y2="${(oy + drawH + 16).toFixed(1)}" stroke="#94a3b8" stroke-width="0.9" stroke-dasharray="3,2"/>
+          <text x="${cxSvg}" y="${(oy + drawH + 25).toFixed(1)}" text-anchor="middle" font-size="8.5" font-weight="bold" fill="#64748b">Y (Myy)</text>
+          <circle cx="${cxSvg}" cy="${cySvg}" r="2.6" fill="#0f172a"/>
+
+          <!-- Rebars -->
+          ${barsSvg}
+
+          <!-- Dimension Lines (Bottom B & Left H) -->
+          <line x1="${ox.toFixed(1)}" y1="${(oy + drawH + 34).toFixed(1)}" x2="${(ox + drawW).toFixed(1)}" y2="${(oy + drawH + 34).toFixed(1)}" stroke="#334155" stroke-width="1"/>
+          <text x="${(ox + drawW / 2).toFixed(1)}" y="${(oy + drawH + 44).toFixed(1)}" text-anchor="middle" font-size="9" font-weight="bold" fill="#1e293b">${geom.shape === "circle" ? `Ø ${num(geom.D, 0)} mm` : `B = ${num(geom.B, 0)} mm`}</text>
+          <line x1="${(ox - 24).toFixed(1)}" y1="${oy.toFixed(1)}" x2="${(ox - 24).toFixed(1)}" y2="${(oy + drawH).toFixed(1)}" stroke="#334155" stroke-width="1"/>
+          <text x="${(ox - 31).toFixed(1)}" y="${(oy + drawH / 2).toFixed(1)}" text-anchor="middle" font-size="9" font-weight="bold" fill="#1e293b" transform="rotate(-90 ${(ox - 31).toFixed(1)} ${(oy + drawH / 2).toFixed(1)})">${geom.shape === "circle" ? `Ø ${num(geom.D, 0)}` : `H = ${num(geom.H, 0)} mm`}</text>
+
+          <!-- Legend -->
+          <g transform="translate(8, ${H - 14})" font-size="7.8">
+            <circle cx="5" cy="0" r="3" fill="#1d4ed8"/><text x="11" y="3" fill="#1e3a8a">${en ? "Comp." : "受壓筋"}</text>
+            <circle cx="54" cy="0" r="3" fill="#dc2626"/><text x="60" y="3" fill="#991b1b">${en ? "Tens." : "受拉筋"}</text>
+            <circle cx="104" cy="0" r="3" fill="#475569" stroke="#facc15" stroke-width="1.5"/><text x="111" y="3" fill="#854d0e">${en ? "Yielded" : "已屈服"}</text>
+            <rect x="164" y="-4" width="10" height="8" fill="#3b82f6" fill-opacity="0.25" stroke="#dc2626" stroke-width="0.9" stroke-dasharray="2,1"/>
+            <text x="178" y="3" fill="#334155">${en ? "Conc. Comp. & NA" : "受壓區 & 中性軸"}</text>
+          </g>
+        </svg>
+        ${clickAddActive ? `<div class="text-[10.5px] text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg px-2.5 py-1 font-medium">${en ? "🎯 Click anywhere inside the concrete to drop a single bar (5 mm snap); click an existing single bar to remove it." : "🎯 點擊混凝土截面內任意位置即可放一枝單筋（自動對齊 5 mm 網格）；點擊已放置的單筋即可刪除。"}</div>` : ""}
+      </div>
+    `;
+
+    return { html, geomMeta: { W, H, ox, oy, drawW, drawH, sc } };
+  }
+
+  function renderAdSecChartsSvg(res) {
+    const en = currentLang === "en";
+    // Chart 1: Signature Oasys AdSec Biaxial Mxx-Myy Contour at N = Ndes
+    const renderBiaxialSvg = () => {
+      const W = 280, H = 250, cx = 144, cy = 122, rPlot = 88;
+      const allMy = res.contour.map(p => Math.abs(p.Myy)).concat([Math.abs(res.MyyDes), 10]);
+      const allMx = res.contour.map(p => Math.abs(p.Mxx)).concat([Math.abs(res.MxxDes), 10]);
+      const maxMy = Math.max(...allMy) * 1.18;
+      const maxMx = Math.max(...allMx) * 1.18;
+      const sx = my => cx + (my / maxMy) * rPlot;
+      const sy = mx => cy - (mx / maxMx) * rPlot;
+      const poly = res.contour.length >= 3
+        ? res.contour.map(p => `${sx(p.Myy).toFixed(1)},${sy(p.Mxx).toFixed(1)}`).join(" ")
+        : "";
+      const dx = sx(res.MyyDes).toFixed(1), dy = sy(res.MxxDes).toFixed(1);
+      const capX = sx(res.capMyy).toFixed(1), capY = sy(res.capMxx).toFixed(1);
+      const ptCol = res.pass ? "#059669" : "#dc2626";
+      return `
+        <div class="bg-slate-50 border border-slate-200 rounded-xl p-2.5">
+          <div class="text-[11px] font-extrabold text-slate-800 mb-1 flex items-center justify-between gap-1">
+            <span>${en ? "Mxx–Myy Biaxial Contour" : "雙向 Mxx–Myy 承載輪廓"}</span>
+            <span class="font-mono text-[10px] ${res.pass ? "text-emerald-700" : "text-red-700"}">N=${num(res.Ndes, 0)} kN</span>
+          </div>
+          <svg viewBox="0 0 ${W} ${H}" class="w-full h-auto bg-white rounded-lg border border-slate-200/80">
+            <!-- Axes -->
+            <line x1="${cx - rPlot - 6}" y1="${cy}" x2="${cx + rPlot + 6}" y2="${cy}" stroke="#94a3b8" stroke-width="1"/>
+            <line x1="${cx}" y1="${cy - rPlot - 6}" x2="${cx}" y2="${cy + rPlot + 6}" stroke="#94a3b8" stroke-width="1"/>
+            <circle cx="${cx}" cy="${cy}" r="${(rPlot * 0.5).toFixed(1)}" fill="none" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+            ${poly ? `<polygon points="${poly}" fill="#3b82f6" fill-opacity="0.14" stroke="#2563eb" stroke-width="2"/>` : `<text x="${cx}" y="${cy - 8}" text-anchor="middle" font-size="9" font-weight="bold" fill="#dc2626">${en ? "N exceeds Nuz / Nt!" : "軸力 N 超出截面純壓/純拉上限！"}</text>`}
+            ${res.Mmag > 0.5 && res.capMag > 0.5 ? `
+              <line x1="${cx}" y1="${cy}" x2="${capX}" y2="${capY}" stroke="#64748b" stroke-width="1.1" stroke-dasharray="3,2"/>
+              <circle cx="${capX}" cy="${capY}" r="3.2" fill="#2563eb" stroke="#ffffff" stroke-width="1"/>
+            ` : ""}
+            <circle cx="${dx}" cy="${dy}" r="4.5" fill="${ptCol}" stroke="#ffffff" stroke-width="1.5"/>
+            <text x="${cx + rPlot + 4}" y="${cy - 4}" text-anchor="end" font-size="8" font-weight="bold" fill="#475569">+Myy (${num(maxMy, 0)})</text>
+            <text x="${cx + 4}" y="${cy - rPlot + 4}" font-size="8" font-weight="bold" fill="#475569">+Mxx (${num(maxMx, 0)})</text>
+            <text x="${W / 2}" y="${H - 8}" text-anchor="middle" font-size="8.5" font-weight="bold" fill="${ptCol}">
+              ${en ? `Design (${num(res.MyyDes, 0)}, ${num(res.MxxDes, 0)}) · Util = ${res.util >= 9.9 ? ">999%" : num(res.util * 100, 1) + "%"}` : `設計點 (${num(res.MyyDes, 0)}, ${num(res.MxxDes, 0)}) · 利用率 ${res.util >= 9.9 ? ">999%" : num(res.util * 100, 1) + "%"}`}
+            </text>
+          </svg>
+        </div>
+      `;
+    };
+
+    // Chart 2: Full Uniaxial N-Mxx & N-Myy Curves (both +M and -M for asymmetric L/T/C sections!)
+    const renderNMSliceSvg = (title, curvePts, designM, color) => {
+      const W = 280, H = 250, padL = 44, padR = 14, padT = 18, padB = 30;
+      const iw = W - padL - padR, ih = H - padT - padB;
+      const maxM = Math.max(Math.abs(designM), ...curvePts.map(p => Math.abs(p.M)), 10) * 1.15;
+      const maxN = Math.max(res.Ndes, res.Nuz, 10) * 1.12;
+      const minN = Math.min(res.Ndes, res.Nt, 0) * 1.15;
+      const sx = m => padL + ((m + maxM) / (2 * maxM)) * iw;
+      const sy = n => padT + ih - ((n - minN) / Math.max(1, maxN - minN)) * ih;
+      const poly = curvePts.map(p => `${sx(p.M).toFixed(1)},${sy(p.N).toFixed(1)}`).join(" ");
+      const x0 = sx(0).toFixed(1), y0 = sy(0).toFixed(1);
+      const yDes = sy(res.Ndes).toFixed(1), xDes = sx(designM).toFixed(1);
+      const ptCol = res.pass ? "#059669" : "#dc2626";
+      return `
+        <div class="bg-slate-50 border border-slate-200 rounded-xl p-2.5">
+          <div class="text-[11px] font-extrabold text-slate-800 mb-1 flex items-center justify-between gap-1">
+            <span>${title}</span>
+            <span class="font-mono text-[10px] text-slate-500">Nuz=${num(res.Nuz, 0)} kN</span>
+          </div>
+          <svg viewBox="0 0 ${W} ${H}" class="w-full h-auto bg-white rounded-lg border border-slate-200/80">
+            <line x1="${x0}" y1="${padT}" x2="${x0}" y2="${padT + ih}" stroke="#94a3b8" stroke-width="1"/>
+            <line x1="${padL}" y1="${y0}" x2="${padL + iw}" y2="${y0}" stroke="#94a3b8" stroke-width="1"/>
+            <line x1="${padL}" y1="${yDes}" x2="${padL + iw}" y2="${yDes}" stroke="#f59e0b" stroke-width="1" stroke-dasharray="3,2"/>
+            <polygon points="${poly}" fill="${color}" fill-opacity="0.12" stroke="${color}" stroke-width="2"/>
+            <circle cx="${xDes}" cy="${yDes}" r="4.2" fill="${ptCol}" stroke="#ffffff" stroke-width="1.4"/>
+            <text x="${padL - 4}" y="${padT + 4}" text-anchor="end" font-size="7.8" fill="#64748b">${num(maxN, 0)}</text>
+            <text x="${padL - 4}" y="${Number(y0) + 3}" text-anchor="end" font-size="7.8" fill="#64748b">0</text>
+            <text x="${padL - 4}" y="${padT + ih}" text-anchor="end" font-size="7.8" fill="#64748b">${num(minN, 0)}</text>
+            <text x="${padL + iw}" y="${H - 8}" text-anchor="end" font-size="8" fill="#475569">+${num(maxM, 0)} kNm</text>
+            <text x="${padL}" y="${H - 8}" text-anchor="start" font-size="8" fill="#475569">-${num(maxM, 0)}</text>
+          </svg>
+        </div>
+      `;
+    };
+
+    return `
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+        ${renderBiaxialSvg()}
+        ${renderNMSliceSvg(en ? "N–Mxx Interaction (±Mxx)" : "N–Mxx 互制曲線（正／負彎矩）", res.curveNMx, res.MxxDes, "#4f46e5")}
+      </div>
+      <div class="mt-3">
+        ${renderNMSliceSvg(en ? "N–Myy Interaction (±Myy)" : "N–Myy 互制曲線（正／負彎矩）", res.curveNMy, res.MyyDes, "#0d9488")}
+      </div>
+    `;
+  }
+
+  function makeDefaultAdSecState(kind) {
+    if (kind === "wall") {
+      return {
+        sec: { shape: "rect", B: 3000, H: 300, D: 800, tw: 300, tf: 300, fcu: 45, fy: 500, cov: 35, linkDia: 10, model: "fig38" },
+        loads: { N: 18000, Mxx: 200, Myy: 4500 },
+        groups: [
+          { id: 1, type: "cbe", side: "both_x", len: 550, nFace: 4, dia: 32 },
+          { id: 2, type: "line", x1: 700, y1: 55, x2: 2300, y2: 55, n: 8, dia: 20 },
+          { id: 3, type: "line", x1: 700, y1: 245, x2: 2300, y2: 245, n: 8, dia: 20 }
+        ],
+        nextGid: 4,
+        clickAdd: false,
+        clickDia: 25
+      };
+    }
+    return {
+      sec: { shape: "rect", B: 400, H: 550, D: 800, tw: 300, tf: 300, fcu: 40, fy: 500, cov: 35, linkDia: 10, model: "fig38" },
+      loads: { N: 3200, Mxx: 180, Myy: 60 },
+      groups: [
+        { id: 1, type: "perimeter", nx: 3, ny: 3, n: 12, sp: 150, dia: 25 }
+      ],
+      nextGid: 2,
+      clickAdd: false,
+      clickDia: 25
+    };
+  }
+
+  function mountAdSecUI(kind, inputEl, outputEl, stateRef, onBridgeFromStd) {
+    const en = currentLang === "en";
+    const L = (zh, enTxt) => (en ? enTxt : zh);
+    const pfx = `adsec_${kind}`;
+    const minRhoLim = kind === "wall" ? 0.4 : 0.8;
+    const maxRhoLim = 4.0;
+
+    const presets = kind === "wall"
+      ? [
+          { id: "cbe", zh: "暗柱剪力牆 CBE", en: "Wall w/ CBE", apply: () => ({ sec: { shape: "rect", B: 3000, H: 300, D: 800, tw: 300, tf: 300, fcu: 45, fy: 500, cov: 35, linkDia: 10, model: "fig38" }, loads: { N: 18000, Mxx: 200, Myy: 4500 }, groups: [{ id: 1, type: "cbe", side: "both_x", len: 550, nFace: 4, dia: 32 }, { id: 2, type: "line", x1: 700, y1: 55, x2: 2300, y2: 55, n: 8, dia: 20 }, { id: 3, type: "line", x1: 700, y1: 245, x2: 2300, y2: 245, n: 8, dia: 20 }], nextGid: 4 }) },
+          { id: "lwall", zh: "L 形轉角牆", en: "L-Shape Wall", apply: () => ({ sec: { shape: "lshape", B: 2200, H: 2000, D: 800, tw: 300, tf: 300, fcu: 45, fy: 500, cov: 35, linkDia: 10, model: "fig38" }, loads: { N: 16000, Mxx: 3200, Myy: 2800 }, groups: [{ id: 1, type: "perimeter", nx: 3, ny: 3, n: 12, sp: 150, dia: 25 }], nextGid: 2 }) },
+          { id: "twall", zh: "T 形翼緣牆", en: "T-Shape Wall", apply: () => ({ sec: { shape: "tshape", B: 2400, H: 1800, D: 800, tw: 300, tf: 300, fcu: 45, fy: 500, cov: 35, linkDia: 10, model: "fig38" }, loads: { N: 18000, Mxx: 3500, Myy: 1800 }, groups: [{ id: 1, type: "perimeter", nx: 3, ny: 3, n: 12, sp: 150, dia: 25 }], nextGid: 2 }) },
+          { id: "cwall", zh: "C 形核筒牆", en: "C-Core Wall", apply: () => ({ sec: { shape: "cshape", B: 2800, H: 1600, D: 800, tw: 300, tf: 300, fcu: 50, fy: 500, cov: 35, linkDia: 10, model: "fig38" }, loads: { N: 24000, Mxx: 4200, Myy: 6500 }, groups: [{ id: 1, type: "perimeter", nx: 3, ny: 3, n: 12, sp: 150, dia: 25 }], nextGid: 2 }) }
+        ]
+      : [
+          { id: "rect", zh: "矩形柱 400×550", en: "Rect 400×550", apply: () => ({ sec: { shape: "rect", B: 400, H: 550, D: 800, tw: 300, tf: 300, fcu: 40, fy: 500, cov: 35, linkDia: 10, model: "fig38" }, loads: { N: 3200, Mxx: 180, Myy: 60 }, groups: [{ id: 1, type: "perimeter", nx: 3, ny: 3, n: 12, sp: 150, dia: 25 }], nextGid: 2 }) },
+          { id: "circ", zh: "圓形柱 Ø800", en: "Circle Ø800", apply: () => ({ sec: { shape: "circle", B: 800, H: 800, D: 800, tw: 300, tf: 300, fcu: 45, fy: 500, cov: 40, linkDia: 10, model: "fig38" }, loads: { N: 8500, Mxx: 420, Myy: 280 }, groups: [{ id: 1, type: "perimeter", nx: 3, ny: 3, n: 12, sp: 150, dia: 32 }], nextGid: 2 }) },
+          { id: "lcol", zh: "L 形轉角柱", en: "L-Column", apply: () => ({ sec: { shape: "lshape", B: 900, H: 900, D: 800, tw: 350, tf: 350, fcu: 45, fy: 500, cov: 35, linkDia: 10, model: "fig38" }, loads: { N: 7500, Mxx: 480, Myy: 420 }, groups: [{ id: 1, type: "perimeter", nx: 3, ny: 3, n: 12, sp: 150, dia: 25 }], nextGid: 2 }) },
+          { id: "tcol", zh: "T 形柱", en: "T-Column", apply: () => ({ sec: { shape: "tshape", B: 1000, H: 800, D: 800, tw: 350, tf: 300, fcu: 45, fy: 500, cov: 35, linkDia: 10, model: "fig38" }, loads: { N: 7800, Mxx: 520, Myy: 350 }, groups: [{ id: 1, type: "perimeter", nx: 3, ny: 3, n: 12, sp: 150, dia: 25 }], nextGid: 2 }) }
+        ];
+
+    function renderInputs() {
+      const st = stateRef.current;
+      const s = st.sec;
+      const ld = st.loads;
+      const isCirc = s.shape === "circle";
+      const hasWeb = s.shape === "lshape" || s.shape === "tshape" || s.shape === "cshape";
+
+      inputEl.innerHTML = `
+        <div class="space-y-3 text-xs">
+          <!-- AdSec Presets -->
+          <div class="flex flex-wrap items-center gap-1.5">
+            ${presets.map(p => `<button type="button" data-adsec-preset="${p.id}" class="px-2 py-1 rounded-lg bg-indigo-50 text-indigo-800 hover:bg-indigo-100 border border-indigo-200/80 text-[11px] font-bold transition">${en ? p.en : p.zh}</button>`).join("")}
+            ${onBridgeFromStd ? `<button type="button" id="${pfx}_sync_std" class="px-2 py-1 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-[11px] font-semibold transition">${L("↺ 同步標準模式尺寸", "↺ Copy from Std")}</button>` : ""}
+          </div>
+
+          <!-- 1. Section Geometry & Concrete Model -->
+          <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+            <div class="font-extrabold text-slate-800">${L("📐 截面形狀與材料（Oasys AdSec 方法）", "📐 Section Shape &amp; Materials (Oasys AdSec Method)")}</div>
+            <div class="grid grid-cols-2 gap-2">
+              <label class="col-span-2 block">
+                <span class="text-slate-600 font-semibold">${L("截面形狀 Section Shape", "Section Shape")}</span>
+                <select id="${pfx}_shape" class="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 bg-white font-semibold">
+                  <option value="rect" ${s.shape === "rect" ? "selected" : ""}>${L("矩形截面 Rectangular (B × H)", "Rectangular (B × H)")}</option>
+                  <option value="circle" ${s.shape === "circle" ? "selected" : ""}>${L("圓形截面 Circular (Ø D)", "Circular (Ø D)")}</option>
+                  <option value="lshape" ${s.shape === "lshape" ? "selected" : ""}>${L("L 形轉角截面 L-Shape (B, H, tw, tf)", "L-Shape (B, H, tw, tf)")}</option>
+                  <option value="tshape" ${s.shape === "tshape" ? "selected" : ""}>${L("T 形翼緣截面 T-Shape (B, H, tw, tf)", "T-Shape (B, H, tw, tf)")}</option>
+                  <option value="cshape" ${s.shape === "cshape" ? "selected" : ""}>${L("C / U 形核筒截面 C-Core (B, H, tw, tf)", "C / U-Core (B, H, tw, tf)")}</option>
+                </select>
+              </label>
+              ${isCirc ? `
+                <label class="col-span-2 block"><span class="text-slate-600 font-medium">${L("圓柱直徑 Diameter D (mm)", "Column Diameter D (mm)")}</span>
+                  <input id="${pfx}_D" type="number" value="${s.D}" min="200" step="25" class="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 bg-white font-mono"/>
+                </label>
+              ` : `
+                <label class="block"><span class="text-slate-600 font-medium">${L("總寬 Width B (X向, mm)", "Total Width B (X, mm)")}</span>
+                  <input id="${pfx}_B" type="number" value="${s.B}" min="150" step="25" class="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 bg-white font-mono"/>
+                </label>
+                <label class="block"><span class="text-slate-600 font-medium">${L("總高 Depth H (Y向, mm)", "Total Depth H (Y, mm)")}</span>
+                  <input id="${pfx}_H" type="number" value="${s.H}" min="150" step="25" class="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 bg-white font-mono"/>
+                </label>
+              `}
+              ${hasWeb ? `
+                <label class="block"><span class="text-slate-600 font-medium">${L("豎肢厚 Web tw (mm)", "Web Thick tw (mm)")}</span>
+                  <input id="${pfx}_tw" type="number" value="${s.tw}" min="120" step="25" class="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 bg-white font-mono"/>
+                </label>
+                <label class="block"><span class="text-slate-600 font-medium">${L("翼緣厚 Flange tf (mm)", "Flange Thick tf (mm)")}</span>
+                  <input id="${pfx}_tf" type="number" value="${s.tf}" min="120" step="25" class="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 bg-white font-mono"/>
+                </label>
+              ` : ""}
+              <label class="block"><span class="text-slate-600 font-medium">${L("混凝土 fcu (MPa)", "Concrete fcu")}</span>
+                <select id="${pfx}_fcu" class="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 bg-white">
+                  ${[25, 30, 35, 40, 45, 50, 55, 60, 70, 80].map(g => `<option value="${g}" ${Number(s.fcu) === g ? "selected" : ""}>C${g}</option>`).join("")}
+                </select>
+              </label>
+              <label class="block"><span class="text-slate-600 font-medium">${L("保護層 c / 箍筋 φv", "Cover c / Link φv")}</span>
+                <div class="flex gap-1 mt-1">
+                  <input id="${pfx}_cov" type="number" value="${s.cov}" min="15" step="5" class="w-1/2 rounded-lg border border-slate-300 px-2 py-1.5 bg-white font-mono"/>
+                  <select id="${pfx}_link" class="w-1/2 rounded-lg border border-slate-300 px-1.5 py-1.5 bg-white">
+                    ${[8, 10, 12, 16].map(d => `<option value="${d}" ${Number(s.linkDia) === d ? "selected" : ""}>T${d}</option>`).join("")}
+                  </select>
+                </div>
+              </label>
+              <label class="col-span-2 block">
+                <span class="text-slate-600 font-medium">${L("混凝土應力應變模型（CoP 2013）", "Concrete Stress-Strain Model (CoP 2013)")}</span>
+                <select id="${pfx}_model" class="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 bg-white text-[11px]">
+                  <option value="fig38" ${s.model !== "fig61" ? "selected" : ""}>${L("CoP Fig. 3.8 拋物線-矩形（Oasys AdSec 標準，0.67fcu/γm）", "CoP Fig. 3.8 Parabolic-Rect. (Oasys AdSec Default, 0.67fcu/γm)")}</option>
+                  <option value="fig61" ${s.model === "fig61" ? "selected" : ""}>${L("CoP Fig. 6.1 簡化等效矩形應力塊（0.45fcu, λx）", "CoP Fig. 6.1 Simplified Rect. Block (0.45fcu, λx)")}</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          <!-- 2. Biaxial Design Forces -->
+          <div class="p-3 rounded-xl bg-blue-50/60 border border-blue-200 space-y-2">
+            <div class="font-extrabold text-blue-900">${L("⚖️ 極限設計內力 ULS（壓正拉負）", "⚖️ ULS Design Forces (+Compression, −Tension)")}</div>
+            <div class="grid grid-cols-3 gap-2">
+              <label class="block"><span class="text-slate-700 font-semibold">${L("軸力 N (kN)", "Axial N (kN)")}</span>
+                <input id="${pfx}_N" type="number" value="${ld.N}" step="100" class="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 bg-white font-mono"/>
+              </label>
+              <label class="block"><span class="text-slate-700 font-semibold">${L("繞 X 軸 Mxx", "Moment Mxx")}</span>
+                <input id="${pfx}_Mxx" type="number" value="${ld.Mxx}" step="20" class="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 bg-white font-mono"/>
+              </label>
+              <label class="block"><span class="text-slate-700 font-semibold">${L("繞 Y 軸 Myy", "Moment Myy")}</span>
+                <input id="${pfx}_Myy" type="number" value="${ld.Myy}" step="20" class="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 bg-white font-mono"/>
+              </label>
+            </div>
+            <div class="text-[10px] text-slate-500">${L("座標約定（對標 Oasys AdSec）：Mxx 繞水平 X 軸（彎曲 Y 方向高度 H）；Myy 繞豎直 Y 軸（彎曲 X 方向寬度 B）。", "Oasys AdSec Axes: Mxx bends about horizontal X-axis (depth H); Myy bends about vertical Y-axis (width B).")}</div>
+          </div>
+
+          <!-- 3. AdSec Rebar Arrangement Groups -->
+          <div class="p-3 rounded-xl bg-indigo-50/50 border border-indigo-200 space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-1.5">
+              <span class="font-extrabold text-indigo-950">${L("🔩 自訂鋼筋佈置（AdSec Rebar Groups）", "🔩 Custom Rebar Arrangement (AdSec Groups)")}</span>
+              <div class="flex flex-wrap gap-1">
+                <button type="button" id="${pfx}_add_perim" class="px-1.5 py-0.5 rounded bg-indigo-600 text-white hover:bg-indigo-700 text-[10px] font-bold transition">${L("+ 周界 Perimeter", "+ Perimeter")}</button>
+                <button type="button" id="${pfx}_add_line" class="px-1.5 py-0.5 rounded bg-blue-600 text-white hover:bg-blue-700 text-[10px] font-bold transition">${L("+ 直線 Line", "+ Line")}</button>
+                <button type="button" id="${pfx}_add_cbe" class="px-1.5 py-0.5 rounded bg-teal-600 text-white hover:bg-teal-700 text-[10px] font-bold transition">${L("+ 暗柱 CBE", "+ End CBE")}</button>
+                <button type="button" id="${pfx}_add_single" class="px-1.5 py-0.5 rounded bg-amber-600 text-white hover:bg-amber-700 text-[10px] font-bold transition">${L("+ 單筋 Single", "+ Single")}</button>
+              </div>
+            </div>
+
+            <!-- Interactive Click-to-Place Bar Toggle -->
+            <div class="flex flex-wrap items-center justify-between gap-2 bg-white border border-indigo-200/80 rounded-lg px-2.5 py-1.5 text-[11px]">
+              <label class="flex items-center gap-1.5 cursor-pointer font-semibold text-indigo-900">
+                <input id="${pfx}_click_mode" type="checkbox" ${st.clickAdd ? "checked" : ""} class="rounded border-indigo-300 text-indigo-600"/>
+                <span>${L("🎯 點擊右側截面圖放筋／刪筋", "🎯 Click Section SVG to Add/Remove Bar")}</span>
+              </label>
+              <label class="flex items-center gap-1 text-slate-600">
+                <span>${L("直徑", "Dia")}:</span>
+                <select id="${pfx}_click_dia" class="rounded border border-slate-300 px-1 py-0.5 bg-slate-50 text-[11px]">
+                  ${[12, 16, 20, 25, 32, 40].map(d => `<option value="${d}" ${Number(st.clickDia) === d ? "selected" : ""}>T${d}</option>`).join("")}
+                </select>
+              </label>
+            </div>
+
+            <div id="${pfx}_groups_list" class="space-y-2"></div>
+          </div>
+        </div>
+      `;
+
+      // Bind preset buttons
+      inputEl.querySelectorAll("[data-adsec-preset]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const pid = btn.getAttribute("data-adsec-preset");
+          const p = presets.find(x => x.id === pid);
+          if (!p) return;
+          const next = p.apply();
+          stateRef.current = { ...stateRef.current, ...next };
+          renderInputs();
+          recalcAdSec();
+        });
+      });
+
+      const syncBtn = document.getElementById(`${pfx}_sync_std`);
+      if (syncBtn && onBridgeFromStd) {
+        syncBtn.addEventListener("click", () => {
+          onBridgeFromStd();
+          renderInputs();
+          recalcAdSec();
+        });
+      }
+
+      const bindSec = (id, key, isStr = false, rebuildInputs = false) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        const handler = () => {
+          stateRef.current.sec[key] = isStr ? el.value : (parseFloat(el.value) || 0);
+          if (rebuildInputs) renderInputs();
+          recalcAdSec();
+        };
+        el.addEventListener(isStr ? "change" : "input", handler);
+        if (!isStr) el.addEventListener("change", handler);
+      };
+      bindSec(`${pfx}_shape`, "shape", true, true);
+      bindSec(`${pfx}_B`, "B");
+      bindSec(`${pfx}_H`, "H");
+      bindSec(`${pfx}_D`, "D");
+      bindSec(`${pfx}_tw`, "tw");
+      bindSec(`${pfx}_tf`, "tf");
+      bindSec(`${pfx}_fcu`, "fcu");
+      bindSec(`${pfx}_cov`, "cov");
+      bindSec(`${pfx}_link`, "linkDia");
+      bindSec(`${pfx}_model`, "model", true, false);
+
+      ["N", "Mxx", "Myy"].forEach(lk => {
+        const el = document.getElementById(`${pfx}_${lk}`);
+        if (el) el.addEventListener("input", () => { stateRef.current.loads[lk] = parseFloat(el.value) || 0; recalcAdSec(); });
+      });
+
+      const clkChk = document.getElementById(`${pfx}_click_mode`);
+      if (clkChk) clkChk.addEventListener("change", () => { stateRef.current.clickAdd = !!clkChk.checked; recalcAdSec(); });
+      const clkDia = document.getElementById(`${pfx}_click_dia`);
+      if (clkDia) clkDia.addEventListener("change", () => { stateRef.current.clickDia = Number(clkDia.value) || 25; });
+
+      document.getElementById(`${pfx}_add_perim`).addEventListener("click", () => {
+        stateRef.current.groups.push({ id: stateRef.current.nextGid++, type: "perimeter", nx: 3, ny: 3, n: 12, sp: 150, dia: 25 });
+        renderGroupsList();
+        recalcAdSec();
+      });
+      document.getElementById(`${pfx}_add_line`).addEventListener("click", () => {
+        const gB = stateRef.current.sec.shape === "circle" ? stateRef.current.sec.D : stateRef.current.sec.B;
+        const gH = stateRef.current.sec.shape === "circle" ? stateRef.current.sec.D : stateRef.current.sec.H;
+        const off = (Number(stateRef.current.sec.cov) || 35) + 22;
+        stateRef.current.groups.push({ id: stateRef.current.nextGid++, type: "line", x1: off, y1: Math.round(gH - off), x2: Math.round(gB - off), y2: Math.round(gH - off), n: 4, dia: 25 });
+        renderGroupsList();
+        recalcAdSec();
+      });
+      document.getElementById(`${pfx}_add_cbe`).addEventListener("click", () => {
+        const gB = stateRef.current.sec.shape === "circle" ? stateRef.current.sec.D : stateRef.current.sec.B;
+        stateRef.current.groups.push({ id: stateRef.current.nextGid++, type: "cbe", side: "both_x", len: Math.min(Math.round(gB * 0.25), 600), nFace: 4, dia: 32 });
+        renderGroupsList();
+        recalcAdSec();
+      });
+      document.getElementById(`${pfx}_add_single`).addEventListener("click", () => {
+        const gB = stateRef.current.sec.shape === "circle" ? stateRef.current.sec.D : stateRef.current.sec.B;
+        const gH = stateRef.current.sec.shape === "circle" ? stateRef.current.sec.D : stateRef.current.sec.H;
+        stateRef.current.groups.push({ id: stateRef.current.nextGid++, type: "single", x: Math.round(gB / 2), y: Math.round(gH / 2), dia: stateRef.current.clickDia || 25 });
+        renderGroupsList();
+        recalcAdSec();
+      });
+
+      renderGroupsList();
+    }
+
+    function renderGroupsList() {
+      const box = document.getElementById(`${pfx}_groups_list`);
+      if (!box) return;
+      const st = stateRef.current;
+      const shape = st.sec.shape;
+      if (st.groups.length === 0) {
+        box.innerHTML = `<div class="text-[11px] text-slate-400 italic py-1">${L("尚未配置鋼筋；請點擊上方按鈕新增周界／直線／暗柱／單筋群組。", "No rebar groups yet; click above to add Perimeter, Line, CBE, or Single bars.")}</div>`;
+        return;
+      }
+
+      const diaOpts = (sel) => [12, 16, 20, 25, 32, 40].map(d => `<option value="${d}" ${Number(sel) === d ? "selected" : ""}>T${d}</option>`).join("");
+
+      box.innerHTML = st.groups.map((g, idx) => {
+        let bodyHtml = "";
+        let tag = "";
+        if (g.type === "perimeter") {
+          tag = L(`G${idx + 1} 周界配筋 Perimeter`, `G${idx + 1} Perimeter Bars`);
+          if (shape === "circle") {
+            bodyHtml = `
+              <div class="grid grid-cols-2 gap-1.5">
+                <label class="block"><span class="text-[10px] text-slate-500">${L("環向總枝數 N", "Total Bars N")}</span>
+                  <input type="number" data-ag-id="${g.id}" data-ag-k="n" value="${g.n || 12}" min="4" max="60" step="2" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
+                </label>
+                <label class="block"><span class="text-[10px] text-slate-500">${L("直徑 φ", "Bar Dia")}</span>
+                  <select data-ag-id="${g.id}" data-ag-k="dia" class="w-full rounded border border-slate-300 px-1 py-0.5 bg-white">${diaOpts(g.dia)}</select>
+                </label>
+              </div>`;
+          } else if (shape === "rect") {
+            bodyHtml = `
+              <div class="grid grid-cols-3 gap-1.5">
+                <label class="block"><span class="text-[10px] text-slate-500">${L("上/下每面 nx", "Top/Bot nx")}</span>
+                  <input type="number" data-ag-id="${g.id}" data-ag-k="nx" value="${g.nx || 3}" min="2" max="40" step="1" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
+                </label>
+                <label class="block"><span class="text-[10px] text-slate-500">${L("左/右每面 ny", "Left/Right ny")}</span>
+                  <input type="number" data-ag-id="${g.id}" data-ag-k="ny" value="${g.ny || 3}" min="2" max="40" step="1" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
+                </label>
+                <label class="block"><span class="text-[10px] text-slate-500">${L("直徑 φ", "Bar Dia")}</span>
+                  <select data-ag-id="${g.id}" data-ag-k="dia" class="w-full rounded border border-slate-300 px-1 py-0.5 bg-white">${diaOpts(g.dia)}</select>
+                </label>
+              </div>`;
+          } else {
+            bodyHtml = `
+              <div class="grid grid-cols-2 gap-1.5">
+                <label class="block"><span class="text-[10px] text-slate-500">${L("沿各牆面間距 s (mm)", "Perimeter Spacing s (mm)")}</span>
+                  <input type="number" data-ag-id="${g.id}" data-ag-k="sp" value="${g.sp || 150}" min="75" max="400" step="25" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
+                </label>
+                <label class="block"><span class="text-[10px] text-slate-500">${L("直徑 φ", "Bar Dia")}</span>
+                  <select data-ag-id="${g.id}" data-ag-k="dia" class="w-full rounded border border-slate-300 px-1 py-0.5 bg-white">${diaOpts(g.dia)}</select>
+                </label>
+              </div>`;
+          }
+        } else if (g.type === "line") {
+          tag = L(`G${idx + 1} 直線鋼筋 Line`, `G${idx + 1} Line of Bars`);
+          bodyHtml = `
+            <div class="grid grid-cols-3 gap-1.5">
+              <label class="block"><span class="text-[10px] text-slate-500">x₁ (mm)</span>
+                <input type="number" data-ag-id="${g.id}" data-ag-k="x1" value="${g.x1}" step="10" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
+              </label>
+              <label class="block"><span class="text-[10px] text-slate-500">y₁ (mm)</span>
+                <input type="number" data-ag-id="${g.id}" data-ag-k="y1" value="${g.y1}" step="10" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
+              </label>
+              <label class="block"><span class="text-[10px] text-slate-500">${L("枝數 n", "Count n")}</span>
+                <input type="number" data-ag-id="${g.id}" data-ag-k="n" value="${g.n}" min="1" max="50" step="1" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
+              </label>
+              <label class="block"><span class="text-[10px] text-slate-500">x₂ (mm)</span>
+                <input type="number" data-ag-id="${g.id}" data-ag-k="x2" value="${g.x2}" step="10" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
+              </label>
+              <label class="block"><span class="text-[10px] text-slate-500">y₂ (mm)</span>
+                <input type="number" data-ag-id="${g.id}" data-ag-k="y2" value="${g.y2}" step="10" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
+              </label>
+              <label class="block"><span class="text-[10px] text-slate-500">${L("直徑 φ", "Dia")}</span>
+                <select data-ag-id="${g.id}" data-ag-k="dia" class="w-full rounded border border-slate-300 px-1 py-0.5 bg-white">${diaOpts(g.dia)}</select>
+              </label>
+            </div>`;
+        } else if (g.type === "cbe") {
+          tag = L(`G${idx + 1} 端區暗柱 CBE`, `G${idx + 1} End Zone CBE`);
+          bodyHtml = `
+            <div class="grid grid-cols-2 gap-1.5">
+              <label class="block"><span class="text-[10px] text-slate-500">${L("位置 Side", "Zone Side")}</span>
+                <select data-ag-id="${g.id}" data-ag-k="side" class="w-full rounded border border-slate-300 px-1 py-0.5 bg-white text-[10.5px]">
+                  <option value="both_x" ${g.side === "both_x" ? "selected" : ""}>${L("左右兩端 Both X-Ends", "Both X-Ends")}</option>
+                  <option value="left" ${g.side === "left" ? "selected" : ""}>${L("僅左端 Left End", "Left End Only")}</option>
+                  <option value="right" ${g.side === "right" ? "selected" : ""}>${L("僅右端 Right End", "Right End Only")}</option>
+                  <option value="both_y" ${g.side === "both_y" ? "selected" : ""}>${L("上下兩端 Both Y-Ends", "Both Y-Ends")}</option>
+                </select>
+              </label>
+              <label class="block"><span class="text-[10px] text-slate-500">${L("暗柱長度 L_cbe (mm)", "Zone Length (mm)")}</span>
+                <input type="number" data-ag-id="${g.id}" data-ag-k="len" value="${g.len || 500}" min="150" step="50" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
+              </label>
+              <label class="block"><span class="text-[10px] text-slate-500">${L("每面枝數 n/face", "Bars / Face")}</span>
+                <input type="number" data-ag-id="${g.id}" data-ag-k="nFace" value="${g.nFace || 4}" min="2" max="20" step="1" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
+              </label>
+              <label class="block"><span class="text-[10px] text-slate-500">${L("直徑 φ", "Dia")}</span>
+                <select data-ag-id="${g.id}" data-ag-k="dia" class="w-full rounded border border-slate-300 px-1 py-0.5 bg-white">${diaOpts(g.dia)}</select>
+              </label>
+            </div>`;
+        } else {
+          tag = L(`G${idx + 1} 單枝鋼筋 Single`, `G${idx + 1} Single Bar`);
+          bodyHtml = `
+            <div class="grid grid-cols-3 gap-1.5">
+              <label class="block"><span class="text-[10px] text-slate-500">x (mm)</span>
+                <input type="number" data-ag-id="${g.id}" data-ag-k="x" value="${g.x}" step="5" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
+              </label>
+              <label class="block"><span class="text-[10px] text-slate-500">y (mm)</span>
+                <input type="number" data-ag-id="${g.id}" data-ag-k="y" value="${g.y}" step="5" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
+              </label>
+              <label class="block"><span class="text-[10px] text-slate-500">${L("直徑 φ", "Dia")}</span>
+                <select data-ag-id="${g.id}" data-ag-k="dia" class="w-full rounded border border-slate-300 px-1 py-0.5 bg-white">${diaOpts(g.dia)}</select>
+              </label>
+            </div>`;
+        }
+        return `
+          <div class="p-2 rounded-lg bg-white border border-slate-200 space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] font-bold text-slate-800">${tag}</span>
+              <button type="button" data-ag-del="${g.id}" class="text-slate-400 hover:text-red-600 font-bold px-1">✕</button>
+            </div>
+            ${bodyHtml}
+          </div>
+        `;
+      }).join("");
+
+      box.querySelectorAll("[data-ag-del]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const id = parseInt(btn.getAttribute("data-ag-del"), 10);
+          stateRef.current.groups = stateRef.current.groups.filter(g => g.id !== id);
+          renderGroupsList();
+          recalcAdSec();
+        });
+      });
+      box.querySelectorAll("[data-ag-id]").forEach(el => {
+        const onEdit = () => {
+          const id = parseInt(el.getAttribute("data-ag-id"), 10);
+          const k = el.getAttribute("data-ag-k");
+          const item = stateRef.current.groups.find(g => g.id === id);
+          if (!item) return;
+          item[k] = k === "side" ? el.value : (parseFloat(el.value) || 0);
+          recalcAdSec();
+        };
+        el.addEventListener("input", onEdit);
+        el.addEventListener("change", onEdit);
+      });
+    }
+
+    function recalcAdSec() {
+      const st = stateRef.current;
+      const geom = buildAdSecGeometry(st.sec);
+      const barPack = expandAdSecBars(st.sec, geom, st.groups);
+      const res = solveAdSecSection(geom, barPack, Number(st.sec.fcu) || 40, Number(st.sec.fy) || 500, st.sec.model, st.loads);
+
+      const minRhoOk = barPack.rhoPct >= minRhoLim - 1e-6;
+      const maxRhoOk = barPack.rhoPct <= maxRhoLim + 1e-6;
+      const overallOk = res.pass && minRhoOk && maxRhoOk;
+
+      const sugg = [];
+      if (!res.axialWithin) {
+        sugg.push(en
+          ? `Axial load N = <strong>${num(res.Ndes, 0)} kN</strong> exceeds pure section capacity (${res.Ndes >= 0 ? `Nuz = ${num(res.Nuz, 0)} kN` : `Nt = ${num(res.Nt, 0)} kN`}): enlarge concrete section, raise fcu, or add vertical bars.`
+          : `軸力 N = <strong>${num(res.Ndes, 0)} kN</strong> 超出截面純壓／純拉極限（${res.Ndes >= 0 ? `Nuz = ${num(res.Nuz, 0)} kN` : `Nt = ${num(res.Nt, 0)} kN`}）：請加大混凝土截面、提高 fcu 或增加縱筋。`);
+      } else if (res.util > 1.0005) {
+        sugg.push(en
+          ? `Biaxial demand lies <strong>outside</strong> the Mxx–Myy failure contour (Util = <strong>${num(res.util * 100, 1)}%</strong>): increase bar size, add Line / CBE bars on the tension edge, or thicken the section.`
+          : `雙向內力點位於 Mxx–Myy 承載輪廓<strong>外側</strong>（利用率 <strong>${num(res.util * 100, 1)}%</strong>）：建議加大鋼筋直徑、於受拉側加配直線／暗柱鋼筋（Line / CBE）或加大截面。`);
+      }
+      if (barPack.outCount > 0) {
+        sugg.push(en
+          ? `<strong>${barPack.outCount} bar(s)</strong> lie outside the concrete boundary: adjust bar coordinates or cover.`
+          : `有 <strong>${barPack.outCount} 枝鋼筋</strong>超出混凝土截面邊界，請調整座標或保護層。`);
+      }
+      if (!minRhoOk) {
+        sugg.push(en
+          ? `Steel ratio ρ = <strong>${num(barPack.rhoPct, 2)}%</strong> is below CoP 2013 minimum (${minRhoLim}%).`
+          : `總配筋率 ρ = <strong>${num(barPack.rhoPct, 2)}%</strong> 低於規範下限（${minRhoLim}%）。`);
+      }
+      if (!maxRhoOk) {
+        sugg.push(en
+          ? `Steel ratio ρ = <strong>${num(barPack.rhoPct, 2)}%</strong> exceeds CoP 2013 maximum (${maxRhoLim}%).`
+          : `總配筋率 ρ = <strong>${num(barPack.rhoPct, 2)}%</strong> 超過規範上限（${maxRhoLim}%）。`);
+      }
+
+      const utilHtml = renderUtilPanel([
+        {
+          labelZh: "雙向 N–Mxx–Myy 承載力（AdSec 輪廓）",
+          labelEn: "Biaxial N–Mxx–Myy Capacity (AdSec)",
+          ratio: res.util,
+          detailZh: res.capMag > 0.5 ? `設計 ||M||=${num(res.Mmag, 0)} / 承載 ${num(res.capMag, 0)} kNm` : `軸力 N=${num(res.Ndes, 0)} / Nuz=${num(res.Nuz, 0)} kN`,
+          detailEn: res.capMag > 0.5 ? `Demand ||M||=${num(res.Mmag, 0)} / Cap ${num(res.capMag, 0)} kNm` : `Axial N=${num(res.Ndes, 0)} / Nuz=${num(res.Nuz, 0)} kN`
+        },
+        {
+          labelZh: "軸壓利用率 (N / Nuz)",
+          labelEn: "Axial Ratio (N / Nuz)",
+          ratio: res.Ndes >= 0 ? (res.Ndes / Math.max(1, res.Nuz)) : (Math.abs(res.Ndes) / Math.max(1, Math.abs(res.Nt))),
+          detailZh: `N=${num(res.Ndes, 0)} / 純壓 Nuz=${num(res.Nuz, 0)} kN (純拉 ${num(res.Nt, 0)})`,
+          detailEn: `N=${num(res.Ndes, 0)} / Nuz=${num(res.Nuz, 0)} kN (Nt=${num(res.Nt, 0)})`
+        },
+        {
+          labelZh: `配筋率 ρ (${minRhoLim}%–${maxRhoLim}%)`,
+          labelEn: `Steel Ratio ρ (${minRhoLim}%–${maxRhoLim}%)`,
+          ratio: !minRhoOk ? 1.05 : (barPack.rhoPct / maxRhoLim),
+          detailZh: `${barPack.summaryStr} = ${num(barPack.Asc, 0)} mm² (ρ = ${num(barPack.rhoPct, 2)}%)`,
+          detailEn: `${barPack.summaryStr} = ${num(barPack.Asc, 0)} mm² (ρ = ${num(barPack.rhoPct, 2)}%)`
+        },
+        {
+          labelZh: "鋼筋邊界與應變狀態",
+          labelEn: "Bar Geometry & ULS Stress",
+          ratio: barPack.outCount > 0 ? 1.5 : 0.25,
+          detailZh: barPack.outCount > 0 ? `${barPack.outCount} 枝超出截面！` : `σs: +${num(res.maxCompSig, 0)} / ${num(res.maxTensSig, 0)} MPa`,
+          detailEn: barPack.outCount > 0 ? `${barPack.outCount} bar(s) out of bounds!` : `σs: +${num(res.maxCompSig, 0)} / ${num(res.maxTensSig, 0)} MPa`
+        }
+      ], sugg,
+        `Oasys AdSec 雙向應變相容分析（${st.sec.model === "fig61" ? "CoP Fig. 6.1" : "CoP Fig. 3.8"}）｜ ${barPack.summaryStr}（ρ = ${num(barPack.rhoPct, 2)}%）`,
+        `Oasys AdSec Biaxial Fiber Analysis (${st.sec.model === "fig61" ? "CoP Fig. 6.1" : "CoP Fig. 3.8"}) | ${barPack.summaryStr} (ρ = ${num(barPack.rhoPct, 2)}%)`
+      );
+
+      const secPack = renderAdSecCrossSectionSvg(kind, geom, barPack, res, st.clickAdd);
+      const chartsHtml = renderAdSecChartsSvg(res);
+
+      outputEl.innerHTML = `
+        ${utilHtml}
+
+        <!-- Card 1: Interactive 2D Cross-Section + Properties -->
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-2xs space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h4 class="text-sm font-extrabold text-slate-900">${L("1. 截面幾何性質與自訂鋼筋配置（AdSec Cross-Section）", "1. Section Geometry, Rebar Layout &amp; ULS Neutral Axis")}</h4>
+            ${badge(overallOk, L("雙向承載力 OK", "Section OK"), L("截面或配筋不通過", "Section FAIL"))}
+          </div>
+          <div class="grid grid-cols-1 xl:grid-cols-12 gap-3 items-start">
+            <div class="xl:col-span-7">${secPack.html}</div>
+            <div class="xl:col-span-5 space-y-2 text-xs">
+              <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1 font-mono text-[11px]">
+                <div class="font-sans font-bold text-slate-800 mb-1">${L("幾何截面性質", "Gross Section Properties")}</div>
+                <div class="flex justify-between"><span class="text-slate-500">Ag:</span><strong>${num(geom.Ag / 1e3, 1)} ×10³ mm²</strong></div>
+                <div class="flex justify-between"><span class="text-slate-500">${L("形心 (Cx, Cy)", "Centroid")}:</span><strong>(${num(geom.Cx, 0)}, ${num(geom.Cy, 0)}) mm</strong></div>
+                <div class="flex justify-between"><span class="text-slate-500">Ixx:</span><strong>${num(geom.Ixx / 1e9, 3)} ×10⁹ mm⁴</strong></div>
+                <div class="flex justify-between"><span class="text-slate-500">Iyy:</span><strong>${num(geom.Iyy / 1e9, 3)} ×10⁹ mm⁴</strong></div>
+              </div>
+              <div class="p-3 rounded-xl bg-indigo-50/60 border border-indigo-200 space-y-1 font-mono text-[11px]">
+                <div class="font-sans font-bold text-indigo-900 mb-1">${L("鋼筋與 ULS 應力狀態", "Steel &amp; ULS Stress State")}</div>
+                <div class="flex justify-between"><span class="text-slate-600">${L("總配筋", "Rebar")}:</span><strong>${barPack.summaryStr} (${barPack.bars.length})</strong></div>
+                <div class="flex justify-between"><span class="text-slate-600">Asc / ρ:</span><strong>${num(barPack.Asc, 0)} mm² (${num(barPack.rhoPct, 2)}%)</strong></div>
+                <div class="flex justify-between"><span class="text-slate-600">${L("純壓 / 純拉", "Nuz / Nt")}:</span><strong>${num(res.Nuz, 0)} / ${num(res.Nt, 0)} kN</strong></div>
+                <div class="flex justify-between"><span class="text-slate-600">${L("中性軸 x / θ", "NA x / θ")}:</span><strong>${num(res.govXna, 0)} mm / ${num((res.govTheta * 180 / Math.PI + 360) % 360, 0)}°</strong></div>
+                <div class="flex justify-between"><span class="text-slate-600">${L("鋼筋壓/拉應力", "Max σs (+/-)")}:</span><strong>+${num(res.maxCompSig, 0)} / ${num(res.maxTensSig, 0)} MPa</strong></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Card 2: AdSec Signature Mxx-Myy Contour & N-M Interaction Diagrams -->
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-2xs space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h4 class="text-sm font-extrabold text-slate-900">${L("2. AdSec 雙向 Mxx–Myy 承載輪廓與 N–M 互制曲線", "2. AdSec Biaxial Mxx–Myy Contour &amp; N–M Interaction Curves")}</h4>
+            <span class="text-[11px] font-mono text-slate-500">${st.sec.model === "fig61" ? "CoP Fig. 6.1" : "CoP Fig. 3.8"} · C${st.sec.fcu} / fy=${st.sec.fy}</span>
+          </div>
+          ${chartsHtml}
+        </div>
+      `;
+
+      // Attach Click-to-Add / Click-to-Remove Single Bar on Section SVG!
+      const secSvg = document.getElementById(`${pfx}_secsvg`);
+      if (st.clickAdd && secSvg && typeof secSvg.addEventListener === "function") {
+        secSvg.addEventListener("click", (ev) => {
+          const tgt = ev.target;
+          if (tgt && typeof tgt.getAttribute === "function" && tgt.getAttribute("data-adsec-bar-type") === "single") {
+            const gid = parseInt(tgt.getAttribute("data-adsec-bar-gid"), 10);
+            stateRef.current.groups = stateRef.current.groups.filter(g => g.id !== gid);
+            renderGroupsList();
+            recalcAdSec();
+            return;
+          }
+          if (typeof secSvg.getBoundingClientRect !== "function") return;
+          const rect = secSvg.getBoundingClientRect();
+          if (!rect || rect.width <= 1) return;
+          const gm = secPack.geomMeta;
+          const svgX = ((ev.clientX - rect.left) / rect.width) * gm.W;
+          const svgY = ((ev.clientY - rect.top) / rect.height) * gm.H;
+          const bx = Math.round(((svgX - gm.ox) / gm.sc) / 5) * 5;
+          const by = Math.round(((gm.oy + gm.drawH - svgY) / gm.sc) / 5) * 5;
+          if (geom.isInside(bx, by)) {
+            stateRef.current.groups.push({ id: stateRef.current.nextGid++, type: "single", x: bx, y: by, dia: Number(stateRef.current.clickDia) || 25 });
+            renderGroupsList();
+            recalcAdSec();
+          }
+        });
+      }
+    }
+
+    renderInputs();
+    recalcAdSec();
+    return { renderInputs, recalcAdSec };
+  }
+
+  // ==================== 3. COLUMN CALCULATOR (HA Manual Sec. 5.0 + Oasys AdSec Section) ====================
   function renderColumnCalculator(mountEl) {
     const en = currentLang === "en";
     const L = (zh, enTxt) => (en ? enTxt : zh);
+    let colMode = "std";
+    let lastAutoBarCount = 8;
+    const adsecColRef = { current: makeDefaultAdSecState("column") };
+    let adsecColCtrl = null;
 
     const topOptsHtml = (selVal) => [
       { v: 1, zh: "頂 1 — 固端 Fixed（深梁≥柱）", en: "Top 1 — Fixed (Beam ≥ Col)" },
@@ -14647,7 +15887,16 @@ window.RC_CALCULATORS = (function () {
             </div>
           </div>
 
-          <div class="grid grid-cols-2 gap-3 text-xs">
+          <div class="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100 border border-slate-200/80 text-[11px] font-bold">
+            <button id="colModeStdBtn" type="button" class="px-2 py-1.5 rounded-lg bg-white text-indigo-700 shadow-2xs transition">
+              ${L("📊 標準矩形柱 (CoP/HA)", "📊 Standard Rect. Column")}
+            </button>
+            <button id="colModeAdsecBtn" type="button" class="px-2 py-1.5 rounded-lg text-slate-600 hover:text-slate-900 transition">
+              ${L("🔷 AdSec 自訂截面配筋", "🔷 AdSec Section &amp; Rebar")}
+            </button>
+          </div>
+
+          <div id="colStdInputsWrap" class="grid grid-cols-2 gap-3 text-xs">
             <div class="col-span-2 text-[11px] font-extrabold text-slate-700">${L("📐 柱截面與材料（Section &amp; Materials）", "📐 Section &amp; Materials")}</div>
             <label class="block"><span class="text-slate-600 font-medium">${L("柱寬 Width b (mm)", "Column Width b (mm)")}</span>
               <input id="c_b" type="number" value="400" min="200" step="25" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
@@ -14678,7 +15927,7 @@ window.RC_CALCULATORS = (function () {
               </div>
             </label>
 
-            <!-- 柱端約束條件 1–4（附 Fixed / Semi-Fixed / Pin / Free 說明） -->
+            <!-- Column end conditions 1-4 (Fixed / Semi-Fixed / Pin / Free) -->
             <div class="col-span-2 space-y-2 p-3 rounded-xl bg-slate-50 border border-slate-200/90">
               <div class="flex items-center justify-between gap-2">
                 <span class="font-bold text-slate-800">${L("柱端約束條件（Table 6.11 &amp; 6.12）", "Column End Conditions (Tables 6.11 &amp; 6.12)")}</span>
@@ -14736,10 +15985,19 @@ window.RC_CALCULATORS = (function () {
                 </div>
               </label>
             </div>
+            <div class="col-span-2 pt-1">
+              <button id="colOpenAdsecBtn" type="button" class="w-full px-3 py-2 rounded-xl bg-gradient-to-r from-indigo-50 to-blue-50 hover:from-indigo-100 hover:to-blue-100 border border-indigo-200 text-indigo-800 text-[11px] font-extrabold transition flex items-center justify-center gap-1.5">
+                <span>🔷</span>
+                <span>${L("在 AdSec 編輯器自訂柱形狀（圓/L/T/C）與鋼筋佈置 →", "Customize Section Shape (Rect/Circle/L/T/C) &amp; Rebar in AdSec →")}</span>
+              </button>
+            </div>
           </div>
+
+          <div id="colAdsecInputsWrap" class="hidden"></div>
         </div>
 
         <div id="colResults" class="lg:col-span-7 space-y-4"></div>
+        <div id="colAdsecResults" class="hidden lg:col-span-7 space-y-4"></div>
       </div>
     `);
 
@@ -14946,6 +16204,8 @@ window.RC_CALCULATORS = (function () {
         provColN > 0 ? `Check Mode: Trial ${barCount}T${dia} (${num(AscProv, 0)} mm², ρ = ${num(rhoProv, 2)}%)` : `Auto-Design Mode: Suggested ${barCount}T${dia} (${num(AscProv, 0)} mm², ρ = ${num(rhoProv, 2)}%)`
       );
 
+      lastAutoBarCount = barCount > 0 ? barCount : 8;
+
       setHtml(document.getElementById("colResults"), `
         ${colUtilHtml}
         <div class="bg-white border border-slate-200 rounded-2xl p-5 shadow-2xs">
@@ -15011,8 +16271,78 @@ window.RC_CALCULATORS = (function () {
       `);
     }
 
-    mountEl.querySelectorAll("input, select").forEach(el => el.addEventListener("input", recalc));
-    mountEl.querySelectorAll("select, input[type=checkbox]").forEach(el => el.addEventListener("change", recalc));
+    const stdWrap = document.getElementById("colStdInputsWrap") || mountEl;
+    const adsecInWrap = document.getElementById("colAdsecInputsWrap");
+    const stdResWrap = document.getElementById("colResults");
+    const adsecResWrap = document.getElementById("colAdsecResults");
+    const modeStdBtn = document.getElementById("colModeStdBtn");
+    const modeAdsecBtn = document.getElementById("colModeAdsecBtn");
+
+    function syncStdToAdsecCol() {
+      const b = Math.max(150, parseFloat(document.getElementById("c_b").value) || 400);
+      const h = Math.max(150, parseFloat(document.getElementById("c_h").value) || 550);
+      const fcu = parseFloat(document.getElementById("c_fcu").value) || 40;
+      const dia = parseFloat(document.getElementById("c_dia").value) || 25;
+      const cov = Math.max(15, parseFloat(document.getElementById("c_cov").value) || 35);
+      const N = Math.max(0, parseFloat(document.getElementById("c_N").value) || 0);
+      const Mx = Math.max(0, parseFloat(document.getElementById("c_Mx").value) || 0);
+      const My = Math.max(0, parseFloat(document.getElementById("c_My").value) || 0);
+      const provN = Math.max(0, parseInt(document.getElementById("c_prov_n").value, 10) || 0);
+      const totalBars = provN >= 4 ? provN : Math.max(4, lastAutoBarCount || 8);
+      const sumXY = Math.max(4, Math.round(totalBars / 2) + 2);
+      const nx = Math.max(2, Math.min(sumXY - 2, Math.round(sumXY * b / (b + h))));
+      const ny = Math.max(2, sumXY - nx);
+      adsecColRef.current = {
+        sec: {
+          shape: "rect", B: b, H: h, D: Math.max(b, h),
+          tw: Math.max(150, Math.round(Math.min(b, h) * 0.6 / 25) * 25),
+          tf: Math.max(150, Math.round(Math.min(b, h) * 0.6 / 25) * 25),
+          fcu, fy: 500, cov, linkDia: 10,
+          model: (adsecColRef.current && adsecColRef.current.sec && adsecColRef.current.sec.model) || "fig38"
+        },
+        loads: { N, Mxx: Mx, Myy: My },
+        groups: [{ id: 1, type: "perimeter", nx, ny, n: Math.max(6, totalBars), sp: 150, dia }],
+        nextGid: 2,
+        clickAdd: adsecColRef.current ? !!adsecColRef.current.clickAdd : false,
+        clickDia: dia
+      };
+    }
+
+    function setColMode(mode) {
+      colMode = mode === "adsec" ? "adsec" : "std";
+      const isAd = colMode === "adsec";
+      if (stdWrap && stdWrap !== mountEl) stdWrap.classList.toggle("hidden", isAd);
+      if (adsecInWrap) adsecInWrap.classList.toggle("hidden", !isAd);
+      if (stdResWrap) stdResWrap.classList.toggle("hidden", isAd);
+      if (adsecResWrap) adsecResWrap.classList.toggle("hidden", !isAd);
+      if (modeStdBtn) modeStdBtn.className = isAd
+        ? "px-2 py-1.5 rounded-lg text-slate-600 hover:text-slate-900 transition"
+        : "px-2 py-1.5 rounded-lg bg-white text-indigo-700 shadow-2xs transition";
+      if (modeAdsecBtn) modeAdsecBtn.className = isAd
+        ? "px-2 py-1.5 rounded-lg bg-white text-indigo-700 shadow-2xs transition"
+        : "px-2 py-1.5 rounded-lg text-slate-600 hover:text-slate-900 transition";
+      if (isAd && adsecInWrap && adsecResWrap) {
+        if (!adsecColCtrl) {
+          adsecColCtrl = mountAdSecUI("column", adsecInWrap, adsecResWrap, adsecColRef, syncStdToAdsecCol);
+        } else {
+          adsecColCtrl.renderInputs();
+          adsecColCtrl.recalcAdSec();
+        }
+      } else {
+        recalc();
+      }
+    }
+
+    if (modeStdBtn) modeStdBtn.addEventListener("click", () => setColMode("std"));
+    if (modeAdsecBtn) modeAdsecBtn.addEventListener("click", () => setColMode("adsec"));
+    const openAdsecColBtn = document.getElementById("colOpenAdsecBtn");
+    if (openAdsecColBtn) openAdsecColBtn.addEventListener("click", () => {
+      syncStdToAdsecCol();
+      setColMode("adsec");
+    });
+
+    stdWrap.querySelectorAll("input, select").forEach(el => el.addEventListener("input", recalc));
+    stdWrap.querySelectorAll("select, input[type=checkbox]").forEach(el => el.addEventListener("change", recalc));
 
     document.getElementById("colPresetBtn").addEventListener("click", () => {
       document.getElementById("c_b").value = 400;
@@ -15029,7 +16359,7 @@ window.RC_CALCULATORS = (function () {
       document.getElementById("c_My").value = 50;
       document.getElementById("c_duct").checked = true;
       document.getElementById("c_prov_n").value = 0;
-      recalc();
+      setColMode("std");
     });
 
     document.getElementById("colPresetHB66Btn").addEventListener("click", () => {
@@ -15047,19 +16377,39 @@ window.RC_CALCULATORS = (function () {
       document.getElementById("c_My").value = 0;
       document.getElementById("c_duct").checked = false;
       document.getElementById("c_prov_n").value = 0;
-      recalc();
+      setColMode("std");
     });
 
-    if (CALC_STATE.column) restoreDomFields(mountEl, CALC_STATE.column);
-    activeStateCapturer = () => { CALC_STATE.column = captureDomFields(mountEl); };
+    if (CALC_STATE.column) {
+      if (CALC_STATE.column.fields) {
+        restoreDomFields(stdWrap, CALC_STATE.column.fields);
+        if (CALC_STATE.column.adsec) adsecColRef.current = JSON.parse(JSON.stringify(CALC_STATE.column.adsec));
+        if (CALC_STATE.column.mode === "adsec") colMode = "adsec";
+      } else {
+        restoreDomFields(stdWrap, CALC_STATE.column);
+      }
+    }
+    activeStateCapturer = () => {
+      CALC_STATE.column = {
+        mode: colMode,
+        fields: captureDomFields(stdWrap),
+        adsec: JSON.parse(JSON.stringify(adsecColRef.current))
+      };
+    };
 
     recalc();
+    if (colMode === "adsec") setColMode("adsec");
   }
 
-  // ==================== 4. WALL CALCULATOR (HA Manual Sec. 7.0) ====================
+  // ==================== 4. WALL CALCULATOR (HA Manual Sec. 7.0 + Oasys AdSec Section) ====================
   function renderWallCalculator(mountEl) {
     const en = currentLang === "en";
     const L = (zh, enTxt) => (en ? enTxt : zh);
+    let wallMode = "std";
+    let lastAutoWallSp = 150;
+    const adsecWallRef = { current: makeDefaultAdSecState("wall") };
+    let adsecWallCtrl = null;
+
     setHtml(mountEl, `
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div class="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 shadow-2xs space-y-4">
@@ -15073,7 +16423,16 @@ window.RC_CALCULATORS = (function () {
             </button>
           </div>
 
-          <div class="grid grid-cols-2 gap-3 text-xs">
+          <div class="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100 border border-slate-200/80 text-[11px] font-bold">
+            <button id="wallModeStdBtn" type="button" class="px-2 py-1.5 rounded-lg bg-white text-indigo-700 shadow-2xs transition">
+              ${L("📊 標準剪力牆 (HA 7.1/7.2)", "📊 Standard Wall (HA 7.1/7.2)")}
+            </button>
+            <button id="wallModeAdsecBtn" type="button" class="px-2 py-1.5 rounded-lg text-slate-600 hover:text-slate-900 transition">
+              ${L("🔷 AdSec 牆截面與配筋", "🔷 AdSec Wall &amp; Rebar")}
+            </button>
+          </div>
+
+          <div id="wallStdInputsWrap" class="grid grid-cols-2 gap-3 text-xs">
             <div class="col-span-2 text-[11px] font-extrabold text-slate-700">${L("📐 牆身尺寸與材料（Geometry &amp; Materials）", "📐 Wall Geometry &amp; Materials")}</div>
             <label class="block"><span class="text-slate-600 font-medium">${L("牆厚 Thickness h (mm)", "Wall Thickness h (mm)")}</span>
               <input id="w_h" type="number" value="300" min="150" step="25" class="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none"/>
@@ -15131,10 +16490,19 @@ window.RC_CALCULATORS = (function () {
                 </div>
               </label>
             </div>
+            <div class="col-span-2 pt-1">
+              <button id="wallOpenAdsecBtn" type="button" class="w-full px-3 py-2 rounded-xl bg-gradient-to-r from-indigo-50 to-blue-50 hover:from-indigo-100 hover:to-blue-100 border border-indigo-200 text-indigo-800 text-[11px] font-extrabold transition flex items-center justify-center gap-1.5">
+                <span>🔷</span>
+                <span>${L("在 AdSec 編輯器自訂牆形狀（L/T/C/暗柱）與配筋 →", "Customize Wall Shape (L/T/C/CBE) &amp; Rebar in AdSec →")}</span>
+              </button>
+            </div>
           </div>
+
+          <div id="wallAdsecInputsWrap" class="hidden"></div>
         </div>
 
         <div id="wallResults" class="lg:col-span-7 space-y-4"></div>
+        <div id="wallAdsecResults" class="hidden lg:col-span-7 space-y-4"></div>
       </div>
     `);
 
@@ -15299,6 +16667,8 @@ window.RC_CALCULATORS = (function () {
         provWallSp > 0 ? `Check Mode: Trial ${vertBar.label} (B.F.), ρv = ${num(rhoProvWall, 2)}%` : `Auto-Design Mode: Suggested ${vertBar.label} (B.F.), ρv = ${num(rhoProvWall, 2)}%`
       );
 
+      lastAutoWallSp = (vertBar && vertBar.spacing > 0) ? vertBar.spacing : 150;
+
       setHtml(document.getElementById("wallResults"), `
         ${wallUtilHtml}
         <div class="bg-white border border-slate-200 rounded-2xl p-5 shadow-2xs">
@@ -15362,8 +16732,75 @@ window.RC_CALCULATORS = (function () {
       `);
     }
 
-    mountEl.querySelectorAll("input, select").forEach(el => el.addEventListener("input", recalc));
-    mountEl.querySelectorAll("select").forEach(el => el.addEventListener("change", recalc));
+    const stdWrap = document.getElementById("wallStdInputsWrap") || mountEl;
+    const adsecInWrap = document.getElementById("wallAdsecInputsWrap");
+    const stdResWrap = document.getElementById("wallResults");
+    const adsecResWrap = document.getElementById("wallAdsecResults");
+    const modeStdBtn = document.getElementById("wallModeStdBtn");
+    const modeAdsecBtn = document.getElementById("wallModeAdsecBtn");
+
+    function syncStdToAdsecWall() {
+      const h = Math.max(120, parseFloat(document.getElementById("w_h").value) || 300);
+      const Lw = Math.max(400, parseFloat(document.getElementById("w_Lw").value) || 3000);
+      const fcu = parseFloat(document.getElementById("w_fcu").value) || 45;
+      const dia = parseFloat(document.getElementById("w_dia").value) || 32;
+      const cov = Math.max(15, parseFloat(document.getElementById("w_cov").value) || 35);
+      const P = Math.max(0, parseFloat(document.getElementById("w_P").value) || 0);
+      const Mx = Math.max(0, parseFloat(document.getElementById("w_Mx").value) || 0);
+      const My = Math.max(0, parseFloat(document.getElementById("w_My").value) || 0);
+      const provSp = Math.max(0, parseFloat(document.getElementById("w_prov_sp").value) || 0);
+      const sp = provSp >= 50 ? provSp : Math.max(75, lastAutoWallSp || 150);
+      const nx = Math.max(2, Math.min(60, Math.round((Lw - 2 * cov - dia) / sp) + 1));
+      adsecWallRef.current = {
+        sec: {
+          shape: "rect", B: Lw, H: h, D: Math.max(Lw, h),
+          tw: h, tf: h, fcu, fy: 500, cov, linkDia: 10,
+          model: (adsecWallRef.current && adsecWallRef.current.sec && adsecWallRef.current.sec.model) || "fig38"
+        },
+        // Wall orientation: B = Lw along X (in-plane Mx bends about Y -> Myy), H = h along Y (out-of-plane My bends about X -> Mxx)
+        loads: { N: P, Mxx: My, Myy: Mx },
+        groups: [{ id: 1, type: "perimeter", nx, ny: 2, n: 12, sp, dia }],
+        nextGid: 2,
+        clickAdd: adsecWallRef.current ? !!adsecWallRef.current.clickAdd : false,
+        clickDia: dia
+      };
+    }
+
+    function setWallMode(mode) {
+      wallMode = mode === "adsec" ? "adsec" : "std";
+      const isAd = wallMode === "adsec";
+      if (stdWrap && stdWrap !== mountEl) stdWrap.classList.toggle("hidden", isAd);
+      if (adsecInWrap) adsecInWrap.classList.toggle("hidden", !isAd);
+      if (stdResWrap) stdResWrap.classList.toggle("hidden", isAd);
+      if (adsecResWrap) adsecResWrap.classList.toggle("hidden", !isAd);
+      if (modeStdBtn) modeStdBtn.className = isAd
+        ? "px-2 py-1.5 rounded-lg text-slate-600 hover:text-slate-900 transition"
+        : "px-2 py-1.5 rounded-lg bg-white text-indigo-700 shadow-2xs transition";
+      if (modeAdsecBtn) modeAdsecBtn.className = isAd
+        ? "px-2 py-1.5 rounded-lg bg-white text-indigo-700 shadow-2xs transition"
+        : "px-2 py-1.5 rounded-lg text-slate-600 hover:text-slate-900 transition";
+      if (isAd && adsecInWrap && adsecResWrap) {
+        if (!adsecWallCtrl) {
+          adsecWallCtrl = mountAdSecUI("wall", adsecInWrap, adsecResWrap, adsecWallRef, syncStdToAdsecWall);
+        } else {
+          adsecWallCtrl.renderInputs();
+          adsecWallCtrl.recalcAdSec();
+        }
+      } else {
+        recalc();
+      }
+    }
+
+    if (modeStdBtn) modeStdBtn.addEventListener("click", () => setWallMode("std"));
+    if (modeAdsecBtn) modeAdsecBtn.addEventListener("click", () => setWallMode("adsec"));
+    const openAdsecWallBtn = document.getElementById("wallOpenAdsecBtn");
+    if (openAdsecWallBtn) openAdsecWallBtn.addEventListener("click", () => {
+      syncStdToAdsecWall();
+      setWallMode("adsec");
+    });
+
+    stdWrap.querySelectorAll("input, select").forEach(el => el.addEventListener("input", recalc));
+    stdWrap.querySelectorAll("select").forEach(el => el.addEventListener("change", recalc));
 
     document.getElementById("wallPresetBtn").addEventListener("click", () => {
       document.getElementById("w_h").value = 300;
@@ -15378,13 +16815,28 @@ window.RC_CALCULATORS = (function () {
       document.getElementById("w_Mx").value = 4500;
       document.getElementById("w_My").value = 300;
       document.getElementById("w_prov_sp").value = 0;
-      recalc();
+      setWallMode("std");
     });
 
-    if (CALC_STATE.wall) restoreDomFields(mountEl, CALC_STATE.wall);
-    activeStateCapturer = () => { CALC_STATE.wall = captureDomFields(mountEl); };
+    if (CALC_STATE.wall) {
+      if (CALC_STATE.wall.fields) {
+        restoreDomFields(stdWrap, CALC_STATE.wall.fields);
+        if (CALC_STATE.wall.adsec) adsecWallRef.current = JSON.parse(JSON.stringify(CALC_STATE.wall.adsec));
+        if (CALC_STATE.wall.mode === "adsec") wallMode = "adsec";
+      } else {
+        restoreDomFields(stdWrap, CALC_STATE.wall);
+      }
+    }
+    activeStateCapturer = () => {
+      CALC_STATE.wall = {
+        mode: wallMode,
+        fields: captureDomFields(stdWrap),
+        adsec: JSON.parse(JSON.stringify(adsecWallRef.current))
+      };
+    };
 
     recalc();
+    if (wallMode === "adsec") setWallMode("adsec");
   }
 
   // ==================== 5. 衝切剪力獨立計算器 (CoP 2013 Cl. 6.1.5.6–6.1.5.7 & HA Sec. 4.6) ====================
