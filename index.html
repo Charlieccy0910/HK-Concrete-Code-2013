@@ -8655,12 +8655,12 @@ window.RC_CALCULATORS = (function () {
           </div>
         </div>
 
-        <!-- Pinned Live Hover Readout Bar -->
-        <div id="b_hover_bar" class="rounded-xl bg-slate-50 border border-slate-200/90 px-3 py-1.5 text-[11px] text-slate-600 flex flex-wrap items-center justify-between gap-2 min-h-[34px]">
-          <span>${en ? "🖱️ Hover anywhere on the diagrams below to inspect exact ULS &amp; SLS values (click to pin / unpin)" : "🖱️ 將鼠標移至下方圖表任意位置，即可查看該處 ULS 與 SLS 精確彎矩 M、剪力 V 與承載力 ±Mu（點擊可鎖定位置）"}</span>
+        <!-- Pinned Live Hover Readout Bar (Zero Chart Obstruction!) -->
+        <div id="b_hover_bar" class="rounded-xl bg-slate-50 border border-slate-200/90 px-3 py-2 text-[11px] text-slate-600 flex flex-wrap items-center gap-2 min-h-[38px]">
+          <span>${en ? "🖱️ Hover anywhere on the diagrams below to inspect exact ULS &amp; SLS values here (click to pin / unpin)" : "🖱️ 將鼠標移至下方圖表任意位置，上方即會即時顯示該處 ULS 與 SLS 精確彎矩 M、剪力 V 與承載力 ±Mu（點擊可鎖定位置）"}</span>
         </div>
 
-        <!-- Interactive SVG Wrapper with Floating Tooltip -->
+        <!-- Interactive SVG Wrapper -->
         <div id="b_diag_wrap" class="relative select-none">
           <svg id="beamDiagSvg" viewBox="0 0 ${W} ${totalH}" class="w-full h-auto bg-slate-50/70 rounded-xl border border-slate-200/80 block">
             <!-- 1. Loading FBD -->
@@ -8696,9 +8696,6 @@ window.RC_CALCULATORS = (function () {
             <!-- Full-height Pointer Capture Rect -->
             <rect id="b_hover_hit" x="${padL}" y="0" width="${iw}" height="${totalH}" fill="transparent" style="cursor:crosshair; touch-action:none;"/>
           </svg>
-
-          <!-- Floating Smart Tooltip (auto-flips left/right so never clipped!) -->
-          <div id="b_hover_tip" class="hidden pointer-events-none absolute z-20 bg-slate-900/95 text-white rounded-xl shadow-xl border border-slate-700/80 px-3 py-2 text-[11px] leading-snug min-w-[215px] max-w-[265px]"></div>
         </div>
       </div>
     `;
@@ -8738,9 +8735,7 @@ window.RC_CALCULATORS = (function () {
     const vlineEl = document.getElementById("b_hover_vline");
     const xpillG = document.getElementById("b_hover_xpill_g");
     const xpillTxt = document.getElementById("b_hover_xpill_txt");
-    const tipEl = document.getElementById("b_hover_tip");
     const barEl = document.getElementById("b_hover_bar");
-    const wrapEl = document.getElementById("b_diag_wrap");
 
     if (!svgEl || !hitEl || typeof hitEl.addEventListener !== "function") return;
 
@@ -8777,7 +8772,7 @@ window.RC_CALCULATORS = (function () {
       ? `${fmtSigned(vL, 1)} / ${fmtSigned(vR, 1)} kN`
       : `${fmtSigned(val, 1)} kN`;
 
-    const idleBarHtml = `<span>${en ? "🖱️ Hover anywhere on the diagrams below to inspect exact ULS &amp; SLS values (click to pin / unpin)" : "🖱️ 將鼠標移至下方圖表任意位置，即可查看該處 ULS 與 SLS 精確彎矩 M、剪力 V 與承載力 ±Mu（點擊可鎖定位置）"}</span>`;
+    const idleBarHtml = `<span>${en ? "🖱️ Hover anywhere on the diagrams below to inspect exact ULS &amp; SLS values here (click to pin / unpin)" : "🖱️ 將鼠標移至下方圖表任意位置，上方即會即時顯示該處 ULS 與 SLS 精確彎矩 M、剪力 V 與承載力 ±Mu（點擊可鎖定位置）"}</span>`;
     let pinnedX = null;
 
     const sx = x => padL + (x / Ltot) * iw;
@@ -8851,61 +8846,28 @@ window.RC_CALCULATORS = (function () {
       const slsVStr = fmtShear(s.slsCharV, s.slsCharVL, s.slsCharVR, s.slsCharVJump);
       const slsQpVStr = fmtShear(s.slsQpV, s.slsQpVL, s.slsQpVR, s.slsQpVJump);
 
-      // Update Pinned Top Live Bar
+      // Update Top Live Readout Bar (Zero obstruction over SFD / BMD!)
       if (barEl) {
+        const capChip = (showUls && s.muPos !== null && s.muNeg !== null)
+          ? `<span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200/80 font-mono text-[10.5px]">${en ? "±Mu Cap" : "實配 ±Mu"}: +${num(s.muPos, 1)} / -${num(s.muNeg, 1)}</span>`
+          : "";
+        const vEnvNote = (showUls && analysis.patternCount > 1 && Math.abs(s.ulsVMax - s.ulsVMin) > 0.2)
+          ? ` <span class="text-indigo-700/80 font-normal">(${en ? "Env" : "包絡"} ${fmtSigned(s.ulsVMax, 1)}/${fmtSigned(s.ulsVMin, 1)})</span>`
+          : "";
         const ulsChip = showUls
-          ? `<span class="px-2 py-0.5 rounded-md bg-indigo-100/90 text-indigo-900 font-mono font-bold">ULS: V=${ulsVStr} · M=${ulsMStr}</span>`
+          ? `<span class="px-2 py-0.5 rounded-md bg-indigo-100/90 text-indigo-950 font-mono font-bold">⚡ ULS: V=${ulsVStr}${vEnvNote} · M=${ulsMStr}</span>`
           : "";
         const slsChip = showSls
-          ? `<span class="px-2 py-0.5 rounded-md bg-emerald-100/90 text-emerald-900 font-mono font-bold">SLS: V=${slsVStr} · M(Char)=${fmtSigned(s.slsCharM, 1)} · M(QP)=${fmtSigned(s.slsQpM, 1)} kNm</span>`
+          ? `<span class="px-2 py-0.5 rounded-md bg-emerald-100/90 text-emerald-950 font-mono font-bold">📐 SLS: V=${slsVStr} <span class="text-teal-800 font-normal">(QP ${slsQpVStr})</span> · M(Char)=${fmtSigned(s.slsCharM, 1)} · M(QP)=${fmtSigned(s.slsQpM, 1)} kNm</span>`
           : "";
         barEl.innerHTML = `
           <div class="flex flex-wrap items-center gap-1.5 w-full">
             <span class="px-2 py-0.5 rounded-md bg-slate-800 text-white font-mono font-bold">${isPinned ? "📌 " : ""}x = ${num(s.x, 2)} m${snapLabel ? ` (${snapLabel})` : ""}</span>
             ${spanTag ? `<span class="text-[10.5px] text-slate-500 font-mono">${spanTag}</span>` : ""}
             ${ulsChip}
+            ${capChip}
             ${slsChip}
           </div>
-        `;
-      }
-
-      // Update Floating Tooltip
-      if (tipEl && wrapEl) {
-        const xFrac = px / W;
-        const placeLeft = xFrac > 0.56;
-        const leftPct = placeLeft ? Math.max(2, (xFrac * 100) - 46) : Math.min(54, (xFrac * 100) + 2.5);
-        const topPct = Math.max(4, Math.min(62, (clientYRelFrac || 0.25) * 100 - 8));
-        tipEl.style.left = `${leftPct.toFixed(1)}%`;
-        tipEl.style.top = `${topPct.toFixed(1)}%`;
-        tipEl.classList.remove("hidden");
-
-        const capLine = (s.muPos !== null && s.muNeg !== null)
-          ? `<div class="text-[10px] text-emerald-300 font-mono pt-0.5">${en ? "Cap" : "實配承載"}: +${num(s.muPos, 1)} / -${num(s.muNeg, 1)} kNm</div>`
-          : "";
-
-        tipEl.innerHTML = `
-          <div class="flex items-center justify-between gap-2 pb-1 mb-1 border-b border-slate-700/80">
-            <span class="font-mono font-extrabold text-amber-300">${isPinned ? "📌 " : ""}x = ${num(s.x, 2)} m</span>
-            <span class="text-[10px] text-slate-300">${snapLabel || spanTag || (en ? "Click to pin" : "點擊鎖定")}</span>
-          </div>
-          ${showUls ? `
-            <div class="space-y-0.5 ${showSls ? "pb-1.5 mb-1.5 border-b border-slate-700/80" : ""}">
-              <div class="text-[10px] font-bold text-indigo-300 uppercase tracking-wide">${en ? "⚡ ULS (1.4D + 1.6L)" : "⚡ ULS 極限狀態 (1.4D+1.6L)"}</div>
-              <div class="flex justify-between gap-2 font-mono"><span class="text-slate-300">${en ? "Shear V" : "剪力 V"}:</span><strong class="text-sky-300">${ulsVStr}</strong></div>
-              ${analysis.patternCount > 1 && Math.abs(s.ulsVMax - s.ulsVMin) > 0.2 ? `<div class="flex justify-between gap-2 font-mono text-[10px]"><span class="text-slate-400">${en ? "V Env." : "剪力包絡"}:</span><span class="text-sky-200">${fmtSigned(s.ulsVMax, 1)} / ${fmtSigned(s.ulsVMin, 1)} kN</span></div>` : ""}
-              <div class="flex justify-between gap-2 font-mono"><span class="text-slate-300">${en ? "Moment M" : "彎矩 M"}:</span><strong class="text-indigo-200">${ulsMStr}</strong></div>
-              ${capLine}
-            </div>
-          ` : ""}
-          ${showSls ? `
-            <div class="space-y-0.5">
-              <div class="text-[10px] font-bold text-emerald-300 uppercase tracking-wide">${en ? `📐 SLS (Char. &amp; QP ψ₂=${num(psi2, 2)})` : `📐 SLS 正常使用 (ψ₂=${num(psi2, 2)})`}</div>
-              <div class="flex justify-between gap-2 font-mono"><span class="text-slate-300">${en ? "V (Char)" : "特徵剪力"}:</span><strong class="text-emerald-300">${slsVStr}</strong></div>
-              <div class="flex justify-between gap-2 font-mono text-[10px]"><span class="text-slate-400">${en ? "V (QP)" : "準永久剪力"}:</span><span class="text-teal-200">${slsQpVStr}</span></div>
-              <div class="flex justify-between gap-2 font-mono"><span class="text-slate-300">${en ? "M (Char)" : "特徵彎矩"}:</span><strong class="text-emerald-200">${fmtSigned(s.slsCharM, 1)} kNm</strong></div>
-              <div class="flex justify-between gap-2 font-mono"><span class="text-slate-300">${en ? "M (QP)" : "準永久彎矩"}:</span><strong class="text-teal-200">${fmtSigned(s.slsQpM, 1)} kNm</strong></div>
-            </div>
-          ` : ""}
         `;
       }
     }
@@ -8913,7 +8875,6 @@ window.RC_CALCULATORS = (function () {
     function hideHover() {
       if (pinnedX !== null) return;
       if (overlayEl) overlayEl.style.display = "none";
-      if (tipEl) tipEl.classList.add("hidden");
       if (barEl) barEl.innerHTML = idleBarHtml;
     }
 
