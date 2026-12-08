@@ -7314,6 +7314,7 @@ window.RC_CALCULATORS = (function () {
   let activeStateCapturer = null;
   let currentActiveCalcTab = "beam";
   let lastCalcTelemetry = null;
+  let lastAdSecTelemetry = null;
 
   function captureDomFields(container) {
     const fields = {};
@@ -11327,10 +11328,13 @@ window.RC_CALCULATORS = (function () {
       const maxLatLen = isCant ? Math.min(25 * b, (100 * b * b) / dDefl) : Math.min(60 * b, (250 * b * b) / dDefl);
       const latOk = Lspan * 1000 <= maxLatLen;
 
-      // Anchorage & Lap (Cl. 8.4 & 8.7)
+      // Anchorage & Lap (Cl. 8.4 & 8.7) & Side Face Bars (Cl. 9.2.1.2)
       const lbT = calcLb(fcu, fy, true, dia);
+      const lbC = calcLb(fcu, fy, false, dia);
       const needSideBars = h > 750;
-      const sideBarDia = needSideBars ? Math.ceil(Math.sqrt((250 * Math.min(b, 500)) / fy)) : 0;
+      const sideBarDiaRaw = needSideBars ? Math.sqrt((250 * Math.min(b, 500)) / fy) : 0;
+      const sideBarDia = needSideBars ? (REBAR_SIZES.find(d => d >= sideBarDiaRaw) || 40) : 0;
+      const cantDepthOk = !isCant || h >= 300;
 
       // 4b. SLS Rigorous Deflection (Cl. 7.3.1, 7.3.5–7.3.6: L/250 & L/500) & Crack Width (Cl. 7.2.3: Eq. 7.1–7.2)
       if (!slsDeflCtx) {
@@ -11391,6 +11395,12 @@ window.RC_CALCULATORS = (function () {
           arr.push(en
             ? `Post-construction deflection δafter = <strong>${num(beamDeflRes.dAfter, 1)} mm</strong> (${beamDeflRes.ratio500Str}) exceeds <strong>L/500 (${num(beamDeflRes.lim500, 1)} mm)</strong> for partitions/finishes: increase h, provide pre-camber, or add deflection head gap above brittle partitions.`
             : `完工後長期撓度 δafter = <strong>${num(beamDeflRes.dAfter, 1)} mm</strong>（${beamDeflRes.ratio500Str}）超過間牆飾面限值 <strong>L/500（${num(beamDeflRes.lim500, 1)} mm）</strong>：建議加高梁深 h、預起拱或於脆性間牆頂預留變形縫。`
+          );
+        }
+        if (!cantDepthOk) {
+          arr.push(en
+            ? `Cantilevered beam depth h = <strong>${h} mm</strong> is below CoP 2013 Cl. 9.4.1(a) minimum <strong>300 mm</strong> at support: increase depth to <strong>h ≥ 300 mm</strong>.`
+            : `懸挑梁支座深度 h = <strong>${h} mm</strong> 低於 CoP 2013 Cl. 9.4.1(a) 最小厚度 <strong>300 mm</strong> 規定：請加大梁高至 <strong>h ≥ 300 mm</strong>。`
           );
         }
         if (!govCrackItem.res.ok) {
@@ -11659,8 +11669,9 @@ window.RC_CALCULATORS = (function () {
           </div>
           <ul class="text-xs text-slate-700 space-y-1 bg-amber-50/60 border border-amber-200/80 rounded-xl p-3.5">
             <li>▸ <strong>配筋率限制（Table 9.1 / Cl. 9.9.1.2）：</strong> 最小 ${num(minRhoPct, 2)}% (${num(AsMin, 0)} mm²)，最大 ${num(maxRhoPct, 2)}% (${num(AsMax, 0)} mm²)。</li>
-            <li>▸ <strong>受拉基本錨固長度 lb（Cl. 8.4）：</strong> <strong>${Math.ceil(lbT.lb)} mm</strong>（約 ${Math.ceil(lbT.mult)}φ；1.4× 搭接約 ${Math.ceil(lbT.lb * 1.4)} mm）。</li>
-            <li>▸ <strong>梁腹防裂腰筋（Cl. 9.2.1.2）：</strong> ${needSideBars ? `<span class="text-amber-900 font-bold">梁高 h > 750 mm，兩側須配置防裂腰筋 ≥ T${Math.max(10, sideBarDia)}@250！</span>` : "h ≤ 750 mm，無需強制設防裂腰筋。"}</li>
+            <li>▸ <strong>受拉基本錨固長度 lb（Cl. 8.4）：</strong> <strong>${Math.ceil(lbT.lb)} mm</strong>（約 ${Math.ceil(lbT.mult)}φ；1.4× 搭接約 ${Math.ceil(lbT.lb * 1.4)} mm）${L(`；受壓 lb,c ≈ ${Math.ceil(lbC.lb)} mm（${Math.ceil(lbC.mult)}φ）`, ` | Comp. lb,c ≈ ${Math.ceil(lbC.lb)} mm (${Math.ceil(lbC.mult)}φ)`)}.</li>
+            <li>▸ <strong>梁腹防裂腰筋（Cl. 9.2.1.2）：</strong> ${needSideBars ? `<span class="text-amber-900 font-bold">梁高 h > 750 mm，兩側須配置防裂腰筋 ≥ T${sideBarDia}@250！</span>${L(`（√(sb·b/fy) = ${num(sideBarDiaRaw, 1)} mm，分佈於受拉側 2/3h = ${Math.ceil(2 * h / 3)} mm 範圍內）`, ` (√(sb·b/fy) = ${num(sideBarDiaRaw, 1)} mm, distributed over 2/3h = ${Math.ceil(2 * h / 3)} mm from tension face)`)}` : "h ≤ 750 mm，無需強制設防裂腰筋。"}</li>
+            ${isCant ? `<li class="${cantDepthOk ? "text-slate-700" : "text-red-700 font-bold"}">▸ <strong>${L("懸挑梁特別要求（Cl. 9.4.1(a)）：", "Cantilever Beam Check (Cl. 9.4.1(a)):")}</strong> ${cantDepthOk ? L(`支座處梁高 h = ${h} mm ≥ 300 mm 合格；外露懸挑須留意 Cl. 9.4.1(k) 裂縫 ≤ 0.1 mm 或工作應力 ≤ 100 MPa。`, `Support depth h = ${h} mm ≥ 300 mm OK; for exposed projecting cantilevers check Cl. 9.4.1(k) (wk ≤ 0.1 mm or fs ≤ 100 MPa).`) : L(`⚠ 支座處梁高 h = ${h} mm < 300 mm，不符 CoP 2013 Cl. 9.4.1(a) 懸挑梁最小厚度 300 mm 規定！`, `⚠ Support depth h = ${h} mm < 300 mm — fails CoP 2013 Cl. 9.4.1(a) minimum 300 mm depth for cantilevered beams!`)}</li>` : ""}
           </ul>
         </div>
 
@@ -13815,6 +13826,7 @@ window.RC_CALCULATORS = (function () {
             <li>▸ <strong>${L("最大間距（Cl. 9.3.1.1）：", "Max Spacing (Cl. 9.3.1.1):")}</strong> ${L(`最大彎矩區${extra2.hasPoints ? "及集中荷載區" : ""}主筋 ≤ min(2h, 250) = <strong>${Math.min(2 * h, 250)} mm</strong>；一般區 ≤ min(3h, 400) = <strong>${Math.min(3 * h, 400)} mm</strong>。`, `Max moment${extra2.hasPoints ? " &amp; concentrated-load" : ""} zone ≤ min(2h, 250) = <strong>${Math.min(2 * h, 250)} mm</strong>; general zone ≤ min(3h, 400) = <strong>${Math.min(3 * h, 400)} mm</strong>.`)}</li>
             <li>▸ <strong>${L("裂縫寬度免計核（HA p.60）：", "Crack Control Exemption (HA p.60):")}</strong> ${crackExempt ? L("✓ 滿足 h ≤ 200 mm 或 ρreq < 0.3%，免直接計算裂縫寬度。", "✓ Satisfies h ≤ 200 mm or ρreq < 0.3% — crack calculation exempt.") : L("⚠ h > 200 mm 且 ρreq ≥ 0.3%，請按 Cl. 9.2.1.4 檢核受拉鋼筋淨距。", "⚠ h > 200 mm and ρreq ≥ 0.3% — check bar clear spacing per Cl. 9.2.1.4.")}</li>
             <li>▸ <strong>${L("不連續邊防裂頂筋（Cl. 9.3.1.2 / HA Fig. 4.4）：", "Discontinuous Edge Top Steel (Cl. 9.3.1.2):")}</strong> ${L(`於簡支／不連續邊配置 ≥ 50% 跨中底筋（且 ≥ 0.13%bh）之頂部防裂筋，伸入跨內 ≥ max(0.15lx, 45φ) = <strong>${Math.max(Math.ceil(0.15 * lx * 1000), 45 * dia)} mm</strong>。`, `Provide top anti-crack steel ≥ 50% mid-span steel (≥ 0.13%bh) extending ≥ max(0.15lx, 45φ) = <strong>${Math.max(Math.ceil(0.15 * lx * 1000), 45 * dia)} mm</strong>.`)}</li>
+            <li>▸ <strong>${L("受拉錨固與搭接（Cl. 8.4 / Table 8.4）：", "Tension Anchorage &amp; Lap (Cl. 8.4 / Table 8.4):")}</strong> ${L(`基本受拉錨固 lb = <strong>${Math.ceil(calcLb(fcu, fy, true, dia).lb)} mm</strong>（${Math.ceil(calcLb(fcu, fy, true, dia).mult)}φ；1.4× 搭接約 ${Math.ceil(calcLb(fcu, fy, true, dia).lb * 1.4)} mm）。`, `Basic tension anchorage lb = <strong>${Math.ceil(calcLb(fcu, fy, true, dia).lb)} mm</strong> (${Math.ceil(calcLb(fcu, fy, true, dia).mult)}φ; 1.4× lap ≈ ${Math.ceil(calcLb(fcu, fy, true, dia).lb * 1.4)} mm).`)}</li>
             <li>▸ <strong>${L("HKIE 考試提醒（Table 6.7 勘誤）：", "HKIE Exam Tip (Table 6.7 Erratum):")}</strong> ${L("官方 Code PDF 第 59 頁 Table 6.7 第 7、8 欄括號內文字誤印為 discontinuous（實應與 Table 6.6 一致為 one long/short edge <em>continuous</em>），本計算器已對齊正確數值與力學邊界。", "Official CoP 2013 PDF p.59 Table 6.7 prints 'discontinuous' inside parentheses for Cases 7–8 (a typo carried from BS 8110; physically one long/short edge <em>continuous</em> matching Table 6.6). This calculator applies the verified mechanics.")}</li>
           </div>
         `;
@@ -14113,6 +14125,24 @@ window.RC_CALCULATORS = (function () {
           `Surface crack width wk = <strong>${num(slab1GovCrack.res.wk, 3)} mm</strong> exceeds <strong>${num(sWlim, 2)} mm</strong> (${slab1GovCrack.barLabel}): tighten bar spacing (reduces acr) or increase steel area.`
         ));
       }
+      // CoP 2013 Cl. 9.4.1 & 9.4.2 Mandatory Cantilevered Slab Rules
+      const hMinCant = lx <= 0.50 ? 110 : (lx <= 0.75 ? 125 : (lx <= 1.00 ? 150 : 175));
+      const cantThickOk = !isCant || h >= hMinCant;
+      const cantDiaOk = !isCant || dia >= 10;
+      const cantSpanOver1200 = isCant && lx > 1.20 + 1e-6;
+      if (isCant && !cantThickOk) {
+        slab1Sugg.push(L(
+          `懸挑板厚度 h = <strong>${h} mm</strong> 低於 CoP 2013 Cl. 9.4.1 規定之最小厚度 <strong>${hMinCant} mm</strong>（跨度 ${num(lx * 1000, 0)} mm）：請加厚至 <strong>h ≥ ${hMinCant} mm</strong>。`,
+          `Cantilevered slab thickness h = <strong>${h} mm</strong> is below CoP 2013 Cl. 9.4.1 minimum <strong>${hMinCant} mm</strong> (for span ${num(lx * 1000, 0)} mm): thicken to <strong>h ≥ ${hMinCant} mm</strong>.`
+        ));
+      }
+      if (isCant && !cantDiaOk) {
+        slab1Sugg.push(L(
+          `懸挑板主筋直徑 T${dia} 低於 CoP 2013 Cl. 9.4.2 規定之最小直徑 <strong>T10</strong>：請改用 <strong>≥ T10</strong> 帶肋鋼筋。`,
+          `Cantilevered slab main bar T${dia} is smaller than CoP 2013 Cl. 9.4.2 minimum <strong>T10</strong>: upgrade to <strong>≥ T10</strong> ribbed bars.`
+        ));
+      }
+      const lbSlabT = calcLb(fcu, fy, true, dia);
 
       const utilFlexGov1 = Math.max(
         utilMid1,
@@ -14471,7 +14501,11 @@ window.RC_CALCULATORS = (function () {
           <li>▸ <strong>${L("最大間距（Cl. 9.3.1.1）：", "Max Spacing (Cl. 9.3.1.1):")}</strong> ${L(`最大彎矩區${extra1.hasPoints ? "及集中荷載區" : ""}主筋 ≤ min(2h, 250) = <strong>${Math.min(2 * h, 250)} mm</strong>；一般區 ≤ min(3h, 400) = <strong>${Math.min(3 * h, 400)} mm</strong>。`, `Max moment${extra1.hasPoints ? " &amp; concentrated-load" : ""} zone ≤ min(2h, 250) = <strong>${Math.min(2 * h, 250)} mm</strong>; general zone ≤ min(3h, 400) = <strong>${Math.min(3 * h, 400)} mm</strong>.`)}</li>
           <li>▸ <strong>裂縫寬度免計核（HA p.60）：</strong> ${crackExempt ? "✓ 滿足 h ≤ 200 mm 或 ρreq < 0.3%，免直接計算裂縫寬度。" : "⚠ h > 200 mm 且 ρreq ≥ 0.3%，請按 Cl. 9.2.1.4 檢核受拉鋼筋淨距。"}</li>
           <li>▸ <strong>支座構造（HA Fig. 4.4）：</strong> 端支座頂部防裂筋 ≥ 50% As（且 ≥ 0.13%），伸入跨中 ≥ max(0.15L, 45φ) = <strong>${Math.max(Math.ceil(0.15 * lx * 1000), 45 * dia)} mm</strong>；中支座底筋連續通過 ≥ 40% As。</li>
-          ${isCant ? `<li class="text-red-800 font-bold">▸ 懸挑板特別檢核（Cl. 9.4）：純懸挑板跨度上限 1200 mm（現 ${num(lx * 1000, 0)} mm）；外露須設 1:75 排水坡度、雙面雙向配筋、頂筋 ≥ 0.25% 且間距 ≤ 150 mm、工作應力 ≤ 100 MPa！</li>` : ""}
+          <li>▸ <strong>${L("受拉錨固與搭接（Cl. 8.4 / Table 8.4）：", "Tension Anchorage &amp; Lap (Cl. 8.4 / Table 8.4):")}</strong> ${L(`基本受拉錨固 lb = <strong>${Math.ceil(lbSlabT.lb)} mm</strong>（${Math.ceil(lbSlabT.mult)}φ；1.4× 搭接約 ${Math.ceil(lbSlabT.lb * 1.4)} mm）${isCant ? "——懸挑板頂筋依 Cl. 9.4.3 必須提供全額錨固長度（不得按應力折減）！" : "。"}`, `Basic tension anchorage lb = <strong>${Math.ceil(lbSlabT.lb)} mm</strong> (${Math.ceil(lbSlabT.mult)}φ; 1.4× lap ≈ ${Math.ceil(lbSlabT.lb * 1.4)} mm)${isCant ? " — Cl. 9.4.3 requires FULL tension anchorage with NO stress reduction!" : "."}`)}</li>
+          ${isCant ? `<li class="${(!cantThickOk || !cantDiaOk || cantSpanOver1200) ? "text-red-800 font-bold" : "text-amber-900 font-semibold"}">▸ <strong>${L("懸挑板特別檢核（Cl. 9.4.1–9.4.3）：", "Cantilevered Slab Rules (Cl. 9.4.1–9.4.3):")}</strong> ${L(
+            `最小厚度要求 <strong>${hMinCant} mm</strong>（現 ${h} mm ${cantThickOk ? "✓" : "✗ 不足！"}）；純懸挑跨度建議 ≤ 1200 mm（現 ${num(lx * 1000, 0)} mm${cantSpanOver1200 ? " ⚠ 超 1200 mm 應改用梁板結構！" : " ✓"}）；雙面雙向帶肋鋼筋、頂筋 ≥ 0.25%、≥ T10、間距 ≤ 150 mm；外露懸挑須滿足 Cl. 9.4.1(k)（wk ≤ 0.1 mm 或工作應力 ≤ 100 MPa）。`,
+            `Min thickness <strong>${hMinCant} mm</strong> (actual ${h} mm ${cantThickOk ? "✓" : "✗ FAIL!"}); pure cantilever span limit 1200 mm (actual ${num(lx * 1000, 0)} mm${cantSpanOver1200 ? " ⚠ > 1200 mm: use beam-and-slab!" : " ✓"}); ribbed bars both faces &amp; directions, top ≥ 0.25%, ≥ T10, spacing ≤ 150 mm; exposed cantilevers require Cl. 9.4.1(k) (wk ≤ 0.1 mm or fs ≤ 100 MPa).`
+          )}</li>` : ""}
         </div>
       `);
     }
@@ -15575,8 +15609,8 @@ window.RC_CALCULATORS = (function () {
           if (shape === "circle") {
             bodyHtml = `
               <div class="grid grid-cols-2 gap-1.5">
-                <label class="block"><span class="text-[10px] text-slate-500">${L("環向總枝數 N", "Total Bars N")}</span>
-                  <input type="number" data-ag-id="${g.id}" data-ag-k="n" value="${g.n || 12}" min="4" max="60" step="2" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
+                <label class="block"><span class="text-[10px] text-slate-500">${L("環向總枝數 N (≥6)", "Total Bars N (≥6)")}</span>
+                  <input type="number" data-ag-id="${g.id}" data-ag-k="n" value="${g.n || 12}" min="6" max="60" step="2" class="w-full rounded border border-slate-300 px-1.5 py-0.5 font-mono bg-white"/>
                 </label>
                 <label class="block"><span class="text-[10px] text-slate-500">${L("直徑 φ", "Bar Dia")}</span>
                   <select data-ag-id="${g.id}" data-ag-k="dia" class="w-full rounded border border-slate-300 px-1 py-0.5 bg-white">${diaOpts(g.dia)}</select>
@@ -15707,7 +15741,40 @@ window.RC_CALCULATORS = (function () {
 
       const minRhoOk = barPack.rhoPct >= minRhoLim - 1e-6;
       const maxRhoOk = barPack.rhoPct <= maxRhoLim + 1e-6;
-      const overallOk = res.pass && minRhoOk && maxRhoOk;
+      const minBarCountReq = kind === "column" ? (geom.shape === "circle" ? 6 : 4) : 2;
+      const minBarCountOk = barPack.bars.length >= minBarCountReq;
+      const minBarDia = barPack.bars.length ? Math.min(...barPack.bars.map(b => b.dia)) : 0;
+      const maxBarDia = barPack.bars.length ? Math.max(...barPack.bars.map(b => b.dia)) : 25;
+      const minBarDiaOk = kind !== "column" || barPack.bars.length === 0 || minBarDia >= 12;
+
+      // CoP 2013 Cl. 8.2 Minimum Clear Spacing Check between adjacent bars (dg=20mm -> max(phi_max, 25mm))
+      let minClearGap = Infinity;
+      for (let i = 0; i < barPack.bars.length; i++) {
+        for (let j = i + 1; j < barPack.bars.length; j++) {
+          const bi = barPack.bars[i], bj = barPack.bars[j];
+          const gap = Math.hypot(bi.x - bj.x, bi.y - bj.y) - (bi.dia + bj.dia) / 2;
+          if (gap < minClearGap) minClearGap = gap;
+        }
+      }
+      const reqClearGap = Math.max(maxBarDia, 25); // CoP Cl. 8.2: max(phi, dg+5=25mm, 20mm)
+      const clearGapOk = !Number.isFinite(minClearGap) || minClearGap >= reqClearGap - 0.5;
+
+      // CoP 2013 Cl. 6.2.1.1(d) / 6.2.2.2(c) Minimum Eccentricity Moment Check
+      const eminX = Math.min(0.05 * geom.H, 20);
+      const eminY = Math.min(0.05 * geom.B, 20);
+      const MminX = res.Ndes > 0 ? (res.Ndes * eminX) / 1000 : 0;
+      const MminY = res.Ndes > 0 ? (res.Ndes * eminY) / 1000 : 0;
+      const belowEminX = res.Ndes > 0 && Math.abs(res.MxxDes) < MminX - 0.5;
+      const belowEminY = res.Ndes > 0 && Math.abs(res.MyyDes) < MminY - 0.5;
+
+      const fcuNum = Number(st.sec.fcu) || 40;
+      const fyNum = Number(st.sec.fy) || 500;
+      const lbAdC = calcLb(fcuNum, fyNum, false, maxBarDia);
+      const lbAdT = calcLb(fcuNum, fyNum, true, maxBarDia);
+      const colAxRatio = (Math.max(0, res.Ndes) * 1000) / Math.max(1, geom.Ag * fcuNum);
+      const wallNcr = (Math.max(0, res.Ndes) * 1000) / Math.max(1, 0.45 * fcuNum * geom.Ag);
+
+      const overallOk = res.pass && minRhoOk && maxRhoOk && minBarCountOk && minBarDiaOk;
 
       const sugg = [];
       if (!res.axialWithin) {
@@ -15723,6 +15790,21 @@ window.RC_CALCULATORS = (function () {
         sugg.push(en
           ? `<strong>${barPack.outCount} bar(s)</strong> lie outside the concrete boundary: adjust bar coordinates or cover.`
           : `有 <strong>${barPack.outCount} 枝鋼筋</strong>超出混凝土截面邊界，請調整座標或保護層。`);
+      }
+      if (!minBarCountOk) {
+        sugg.push(en
+          ? `Only <strong>${barPack.bars.length} bar(s)</strong> provided — CoP 2013 Cl. 9.5.1 requires at least <strong>${minBarCountReq} bars</strong> (${geom.shape === "circle" ? "circular column ≥ 6" : "column ≥ 4"}).`
+          : `目前僅配置 <strong>${barPack.bars.length} 枝</strong>縱筋——CoP 2013 Cl. 9.5.1 規定至少須配置 <strong>${minBarCountReq} 枝</strong>（${geom.shape === "circle" ? "圓形柱 ≥ 6 枝" : "柱 ≥ 4 枝"}）。`);
+      }
+      if (!minBarDiaOk) {
+        sugg.push(en
+          ? `Minimum bar diameter T${minBarDia} is below CoP 2013 Cl. 9.5.1 minimum <strong>T12</strong> for columns.`
+          : `最小縱筋直徑 T${minBarDia} 低於 CoP 2013 Cl. 9.5.1 柱最小直徑 <strong>T12</strong> 規定。`);
+      }
+      if (!clearGapOk) {
+        sugg.push(en
+          ? `Bar congestion warning (Cl. 8.2): minimum clear gap between bars is <strong>${num(minClearGap, 1)} mm</strong> &lt; max(φ=${maxBarDia}, dg+5=25) = <strong>${reqClearGap} mm</strong> — widen spacing or adjust bar coordinates.`
+          : `鋼筋淨距過密警告（Cl. 8.2）：相鄰鋼筋最小淨距為 <strong>${num(minClearGap, 1)} mm</strong> &lt; max(φ=${maxBarDia}, dg+5=25) = <strong>${reqClearGap} mm</strong>，請放大間距或調整座標以利混凝土振搗。`);
       }
       if (!minRhoOk) {
         sugg.push(en
@@ -15769,8 +15851,50 @@ window.RC_CALCULATORS = (function () {
         `Oasys AdSec Biaxial Fiber Analysis (${st.sec.model === "fig61" ? "CoP Fig. 6.1" : "CoP Fig. 3.8"}) | ${barPack.summaryStr} (ρ = ${num(barPack.rhoPct, 2)}%)`
       );
 
+      lastAdSecTelemetry = {
+        kind,
+        shape: geom.shape,
+        B: geom.B,
+        H: geom.H,
+        D: geom.D,
+        fcu: fcuNum,
+        fy: fyNum,
+        model: st.sec.model,
+        rebarSummary: barPack.summaryStr,
+        barCount: barPack.bars.length,
+        Asc: Math.round(barPack.Asc),
+        rhoPct: Number(barPack.rhoPct.toFixed(2)),
+        N: res.Ndes,
+        Mxx: res.MxxDes,
+        Myy: res.MyyDes,
+        Nuz: Math.round(res.Nuz),
+        Nt: Math.round(res.Nt),
+        utilPct: Number((res.util * 100).toFixed(1)),
+        pass: overallOk
+      };
+
       const secPack = renderAdSecCrossSectionSvg(kind, geom, barPack, res, st.clickAdd);
       const chartsHtml = renderAdSecChartsSvg(res);
+
+      // Build Per-Bar ULS Strain & Stress Table (Oasys AdSec Component Results)
+      const stressRows = (res.govState && res.govState.barStresses ? res.govState.barStresses : []).map((bs, idx) => {
+        const b = barPack.bars[bs.idx] || {};
+        const epsPermille = (bs.eps * 1000).toFixed(2);
+        const stateBadge = !b.inside
+          ? `<span class="text-amber-700 font-bold">${L("界外", "Out")}</span>`
+          : (bs.yielded
+              ? `<span class="font-bold ${bs.sigS >= 0 ? "text-blue-700" : "text-red-700"}">${bs.sigS >= 0 ? L("受壓屈服", "Comp Yield") : L("受拉屈服", "Tens Yield")}</span>`
+              : `<span class="text-slate-600">${bs.sigS >= 0 ? L("彈性受壓", "Elast Comp") : L("彈性受拉", "Elast Tens")}</span>`);
+        return `
+          <tr class="border-t border-slate-100 hover:bg-slate-50">
+            <td class="py-1 px-2 text-slate-400">#${idx + 1}</td>
+            <td class="py-1 px-2 font-bold">T${b.dia || ""}</td>
+            <td class="py-1 px-2">(${num(b.x || 0, 0)}, ${num(b.y || 0, 0)})</td>
+            <td class="py-1 px-2 text-right">${epsPermille}‰</td>
+            <td class="py-1 px-2 text-right font-bold ${bs.sigS > 20 ? "text-blue-700" : (bs.sigS < -20 ? "text-red-700" : "text-slate-600")}">${bs.sigS >= 0 ? "+" : ""}${num(bs.sigS, 1)}</td>
+            <td class="py-1 px-2 text-right">${stateBadge}</td>
+          </tr>`;
+      }).join("");
 
       outputEl.innerHTML = `
         ${utilHtml}
@@ -15801,6 +15925,29 @@ window.RC_CALCULATORS = (function () {
               </div>
             </div>
           </div>
+          ${stressRows ? `
+            <details class="rounded-xl border border-slate-200 bg-slate-50/70 text-[11px]">
+              <summary class="cursor-pointer select-none px-3 py-2 font-bold text-slate-700 hover:text-indigo-800 flex items-center justify-between">
+                <span>${L(`📋 展開各枝鋼筋 ULS 應變／應力明細（AdSec Component Results · 共 ${barPack.bars.length} 枝）`, `📋 View Per-Bar ULS Strain &amp; Stress Schedule (AdSec Component Results · ${barPack.bars.length} bars)`)}</span>
+                <span class="font-mono text-[10px] text-slate-400">εcu=${(res.ecu * 1000).toFixed(2)}‰ | fyd=${num(0.87 * fyNum, 0)} MPa</span>
+              </summary>
+              <div class="max-h-56 overflow-y-auto border-t border-slate-200 bg-white rounded-b-xl">
+                <table class="w-full font-mono text-[10.5px] border-collapse">
+                  <thead class="bg-slate-100 text-slate-600 sticky top-0">
+                    <tr>
+                      <th class="py-1 px-2 text-left">#</th>
+                      <th class="py-1 px-2 text-left">${L("鋼筋", "Bar")}</th>
+                      <th class="py-1 px-2 text-left">(x, y) mm</th>
+                      <th class="py-1 px-2 text-right">${L("應變 εs", "Strain εs")}</th>
+                      <th class="py-1 px-2 text-right">${L("應力 σs (MPa)", "Stress σs (MPa)")}</th>
+                      <th class="py-1 px-2 text-right">${L("狀態", "State")}</th>
+                    </tr>
+                  </thead>
+                  <tbody>${stressRows}</tbody>
+                </table>
+              </div>
+            </details>
+          ` : ""}
         </div>
 
         <!-- Card 2: AdSec Signature Mxx-Myy Contour & N-M Interaction Diagrams -->
@@ -15810,6 +15957,18 @@ window.RC_CALCULATORS = (function () {
             <span class="text-[11px] font-mono text-slate-500">${st.sec.model === "fig61" ? "CoP Fig. 6.1" : "CoP Fig. 3.8"} · C${st.sec.fcu} / fy=${st.sec.fy}</span>
           </div>
           ${chartsHtml}
+        </div>
+
+        <!-- Card 3: HK CoP 2013 Section Detailing & Ductility Checklist -->
+        <div class="bg-amber-50/70 border border-amber-200 rounded-2xl p-4 text-xs text-slate-700 space-y-1">
+          <div class="font-extrabold text-amber-900 mb-1">${L("3. HK CoP 2013 截面構造與延性檢核（Cl. 6.2 / 8.2 / 8.4 / 9.5 / 9.6 / 9.9）", "3. HK CoP 2013 Section Detailing &amp; Ductility Checklist (Cl. 6.2 / 8.2 / 8.4 / 9.5 / 9.6 / 9.9)")}</div>
+          ${(belowEminX || belowEminY) ? `<li class="text-amber-900 font-semibold">▸ <strong>${L("最小偏心彎矩提醒（Cl. 6.2.1.1(d) / 6.2.2.2(c)）：", "Min. Eccentricity Notice (Cl. 6.2.1.1(d) / 6.2.2.2(c)):")}</strong> ${L(`依 emin = min(0.05h, 20 mm)，本軸力對應最小彎矩 Mmin,x = <strong>${num(MminX, 1)} kNm</strong>、Mmin,y = <strong>${num(MminY, 1)} kNm</strong>（目前輸入 |Mxx|=${num(Math.abs(res.MxxDes), 1)}, |Myy|=${num(Math.abs(res.MyyDes), 1)} kNm）。`, `Per emin = min(0.05h, 20 mm), minimum design moments are Mmin,x = <strong>${num(MminX, 1)} kNm</strong>, Mmin,y = <strong>${num(MminY, 1)} kNm</strong> (current input |Mxx|=${num(Math.abs(res.MxxDes), 1)}, |Myy|=${num(Math.abs(res.MyyDes), 1)} kNm).`)}</li>` : ""}
+          <li>▸ <strong>${L("鋼筋淨距與排佈（Cl. 8.2 / Cl. 9.5.1）：", "Bar Spacing &amp; Min Count (Cl. 8.2 / Cl. 9.5.1):")}</strong> ${Number.isFinite(minClearGap) ? L(`相鄰鋼筋最小淨距 = <strong>${num(minClearGap, 1)} mm</strong>（規範要求 ≥ ${reqClearGap} mm ${clearGapOk ? "✓" : "⚠ 過密！"}）`, `Min clear bar gap = <strong>${num(minClearGap, 1)} mm</strong> (Code req ≥ ${reqClearGap} mm ${clearGapOk ? "✓" : "⚠ Congested!"})`) : L("單筋或無筋配置", "0 or 1 bar")}${kind === "column" ? L(`；共 ${barPack.bars.length} 枝（規範下限 ≥ ${minBarCountReq} 枝 ${minBarCountOk ? "✓" : "✗"}）。`, `; ${barPack.bars.length} bars (min ${minBarCountReq} ${minBarCountOk ? "✓" : "✗"}).`) : "."}</li>
+          ${kind === "column"
+            ? `<li>▸ <strong>${L("延性柱軸壓比（Cl. 9.9.2.2）：", "Ductile Column Axial Ratio (Cl. 9.9.2.2):")}</strong> N / (Ag·fcu) = <strong class="${colAxRatio > 0.60 ? "text-red-700" : "text-slate-900"}">${num(colAxRatio, 3)}</strong> ${colAxRatio > 0.60 ? L("（⚠ 超過延性柱上限 0.60！）", "(⚠ Exceeds ductile column cap 0.60!)") : (colAxRatio > 0.30 ? L("（≤ 0.60 ✓；臨界區 lcr = max(2.0h, lo/6)）", "(≤ 0.60 ✓; critical zone lcr = max(2.0h, lo/6))") : L("（≤ 0.30 ✓；臨界區 lcr = max(1.0–1.5h, lo/6)）", "(≤ 0.30 ✓; critical zone lcr = max(1.0–1.5h, lo/6))"))}</li>`
+            : `<li>▸ <strong>${L("剪力牆軸壓比 Ncr 與暗柱要求（Cl. 9.9.3.2–9.9.3.5 / Eq. 9.8）：", "Wall Axial Ratio Ncr &amp; CBE Requirement (Cl. 9.9.3.2–9.9.3.5 / Eq. 9.8):")}</strong> Ncr = N/(0.45·fcu·Ag) = <strong class="${wallNcr > 0.75 ? "text-red-700" : "text-slate-900"}">${num(wallNcr, 2)}</strong> → ${wallNcr > 0.75 ? L("⚠ 超出 0.75 延性剪力牆上限！", "⚠ Exceeds 0.75 ductile shear wall cap!") : (wallNcr > 0.38 ? L("臨界區及上一層須設 <strong>Type 3 CBE</strong>（≥ 1.0%, ≥ 6T16, s ≤ 150, 箍筋 ≥ T12@150）。", "<strong>Type 3 CBE</strong> in critical zone &amp; storey above (≥ 1.0%, ≥ 6T16, s ≤ 150, links ≥ T12@150).") : L("臨界區須設 <strong>Type 2 CBE</strong>（≥ 0.8%, ≥ 6T16, 箍筋 ≥ T10@200），其餘設 Type 1。", "<strong>Type 2 CBE</strong> in critical zone (≥ 0.8%, ≥ 6T16, links ≥ T10@200); Type 1 elsewhere."))}</li>`
+          }
+          <li>▸ <strong>${L("錨固與搭接長度（Cl. 8.4 / Table 8.4）：", "Anchorage &amp; Lap Lengths (Cl. 8.4 / Table 8.4):")}</strong> ${L(`最大主筋 T${maxBarDia}：受壓 lb,c = <strong>${Math.ceil(lbAdC.lb)} mm</strong>（${Math.ceil(lbAdC.mult)}φ，受壓搭接 1.25× ≈ ${Math.ceil(lbAdC.lb * 1.25)} mm）；受拉 lb,t = <strong>${Math.ceil(lbAdT.lb)} mm</strong>（${Math.ceil(lbAdT.mult)}φ）。`, `Max bar T${maxBarDia}: comp. lb,c = <strong>${Math.ceil(lbAdC.lb)} mm</strong> (${Math.ceil(lbAdC.mult)}φ; comp. lap 1.25× ≈ ${Math.ceil(lbAdC.lb * 1.25)} mm); tension lb,t = <strong>${Math.ceil(lbAdT.lb)} mm</strong> (${Math.ceil(lbAdT.mult)}φ).`)}</li>
         </div>
       `;
 
@@ -16002,6 +16161,7 @@ window.RC_CALCULATORS = (function () {
     `);
 
     function recalc() {
+      lastAdSecTelemetry = null;
       const b = Math.max(150, parseFloat(document.getElementById("c_b").value) || 400);
       const h = Math.max(150, parseFloat(document.getElementById("c_h").value) || 550);
       const lo = Math.max(1.0, parseFloat(document.getElementById("c_lo").value) || 4.0) * 1000;
@@ -16267,6 +16427,7 @@ window.RC_CALCULATORS = (function () {
           <li>▸ <strong>潛在塑性鉸臨界區長度 lcr（Cl. 9.9.2.2）：</strong> 依軸壓比 ${num(axialRatio, 2)} 取 max(${lcrMult}h, lo/6) = <strong>${Math.ceil(lcr)} mm</strong>。</li>
           <li>▸ <strong>箍筋細部要求：</strong> 最小直徑 ≥ <strong>T${linkDiaMin}</strong>；臨界區內最大間距 ≤ <strong>${linkSpCrit} mm</strong>（135° 閉合彎鉤，柱面橫向受約束縱筋距 ≤ max(0.25×邊長, 200)）。</li>
           <li>▸ <strong>搭接／連接器位置（Cl. 9.9.2.1(d)）：</strong> 除非滿足強柱弱梁 ∑Mc ≥ 1.2∑Mb，否則搭接中心須位於樓層淨高中間 1/2 區（距樓面 ≥ H/4）。</li>
+          <li>▸ <strong>${L("錨固與搭接長度（Cl. 8.4 / Table 8.4）：", "Anchorage &amp; Lap Lengths (Cl. 8.4 / Table 8.4):")}</strong> ${L(`T${dia} 受壓基本錨固 lb,c = <strong>${Math.ceil(calcLb(fcu, fy, false, dia).lb)} mm</strong>（${Math.ceil(calcLb(fcu, fy, false, dia).mult)}φ，受壓搭接 1.25× ≈ ${Math.ceil(calcLb(fcu, fy, false, dia).lb * 1.25)} mm）；受拉 lb,t = <strong>${Math.ceil(calcLb(fcu, fy, true, dia).lb)} mm</strong>（${Math.ceil(calcLb(fcu, fy, true, dia).mult)}φ）。`, `T${dia} comp. anchorage lb,c = <strong>${Math.ceil(calcLb(fcu, fy, false, dia).lb)} mm</strong> (${Math.ceil(calcLb(fcu, fy, false, dia).mult)}φ; comp. lap 1.25× ≈ ${Math.ceil(calcLb(fcu, fy, false, dia).lb * 1.25)} mm); tension lb,t = <strong>${Math.ceil(calcLb(fcu, fy, true, dia).lb)} mm</strong> (${Math.ceil(calcLb(fcu, fy, true, dia).mult)}φ).`)}</li>
         </div>
       `);
     }
@@ -16507,6 +16668,7 @@ window.RC_CALCULATORS = (function () {
     `);
 
     function recalc() {
+      lastAdSecTelemetry = null;
       const h = Math.max(120, parseFloat(document.getElementById("w_h").value) || 300);
       const Lw = Math.max(400, parseFloat(document.getElementById("w_Lw").value) || 3000);
       const lo = Math.max(1.5, parseFloat(document.getElementById("w_lo").value) || 3.5) * 1000;
@@ -16726,8 +16888,24 @@ window.RC_CALCULATORS = (function () {
         <div class="bg-amber-50/70 border border-amber-200 rounded-2xl p-4 text-xs text-slate-700 space-y-1">
           <div class="font-extrabold text-amber-900 mb-1">3. HKHA Manual Sec. 7.1 &amp; Cl. 9.6 / 9.9.3 牆體細部檢核</div>
           <li>▸ <strong>豎筋上下限（Cl. 9.6.2）：</strong> 0.4% ≤ ρv ≤ 4.0%（搭接處上限 8.0%），最大間距 ≤ min(3h, 400) = <strong>${maxVertSp} mm</strong>。</li>
-          <li>▸ <strong>橫向拉結箍筋（Cl. 9.6.4）：</strong> ${needLinks ? `<span class="text-red-700 font-bold">⚠ 豎向受壓配筋 > 2.0%，必須配置貫穿牆厚之拉結筋（直徑 ≥ max(6mm, φv/4) = T${snapLinkDia(Math.max(6, Math.ceil(dia / 4)))}，間距 ≤ 2h = ${2 * h} mm）！</span>` : "ρv ≤ 2.0%，一般無需強制設貫穿牆厚抗壓拉筋（延性約束暗柱除外）。"}</li>
+          <li>▸ <strong>${L("橫向拉結箍筋（Cl. 9.6.4）：", "Transverse Links (Cl. 9.6.4):")}</strong> ${needLinks
+            ? `<span class="text-red-700 font-bold">${L(
+                `⚠ 豎向受壓配筋 > 2.0%，必須配置貫穿牆厚之拉結筋：直徑 ≥ max(6mm, φv/4) = T${snapLinkDia(Math.max(6, Math.ceil(dia / 4)))}，水平間距 ≤ 2h = ${2 * h} mm，豎向間距 ≤ min(2h, 16φv) = ${Math.min(2 * h, 16 * dia)} mm（任何受壓豎筋距受約束筋 ≤ 200 mm）！`,
+                `⚠ Vert. compression steel > 2.0% — through-thickness links required: dia ≥ max(6mm, φv/4) = T${snapLinkDia(Math.max(6, Math.ceil(dia / 4)))}, horiz. spacing ≤ 2h = ${2 * h} mm, vert. spacing ≤ min(2h, 16φv) = ${Math.min(2 * h, 16 * dia)} mm (≤ 200 mm from restrained bar)!`
+              )}</span>`
+            : L("ρv ≤ 2.0%，一般無需強制設貫穿牆厚抗壓拉筋（延性約束暗柱除外）。", "ρv ≤ 2.0% — through-thickness compression links not mandatory (except in ductile CBEs).")}</li>
+          <li>▸ <strong>${L("剪力牆軸壓比 Ncr 與約束暗柱 CBE（Cl. 9.9.3.2–9.9.3.5 / Eq. 9.8）：", "Wall Axial Ratio Ncr &amp; CBE Type (Cl. 9.9.3.2–9.9.3.5 / Eq. 9.8):")}</strong> ${(() => {
+            const Ncr = (P * 1000) / (0.45 * fcu * h * Lw);
+            if (Ncr > 0.75) {
+              return `<span class="text-red-700 font-bold">${L(`Ncr = P / (0.45·fcu·Ac) = ${num(Ncr, 2)} > 0.75！超出延性剪力牆上限（Cl. 9.9.3.3），須加厚牆身或提高 fcu。`, `Ncr = P / (0.45·fcu·Ac) = ${num(Ncr, 2)} > 0.75! Exceeds ductile shear wall cap (Cl. 9.9.3.3) — thicken wall or raise fcu.`)}</span>`;
+            }
+            if (Ncr > 0.38) {
+              return L(`Ncr = <strong>${num(Ncr, 2)}</strong>（0.38 < Ncr ≤ 0.75）→ 臨界區及上一層須設 <strong>Type 3 CBE</strong>（≥ 1.0%、≥ 6T16、間距 ≤ 150、箍筋 ≥ T12@150），其餘樓層設 Type 1 CBE。`, `Ncr = <strong>${num(Ncr, 2)}</strong> (0.38 < Ncr ≤ 0.75) → <strong>Type 3 CBE</strong> in critical zone &amp; storey above (≥ 1.0%, ≥ 6T16, s ≤ 150, links ≥ T12@150); Type 1 CBE elsewhere.`);
+            }
+            return L(`Ncr = <strong>${num(Ncr, 2)}</strong>（≤ 0.38）→ 臨界區須設 <strong>Type 2 CBE</strong>（≥ 0.8%、≥ 6T16、箍筋 ≥ T10@200），其餘樓層設 Type 1 CBE（≥ 0.6%、≥ 6T12、箍筋 ≥ T10@250）。`, `Ncr = <strong>${num(Ncr, 2)}</strong> (≤ 0.38) → <strong>Type 2 CBE</strong> in critical zone (≥ 0.8%, ≥ 6T16, links ≥ T10@200); Type 1 CBE elsewhere (≥ 0.6%, ≥ 6T12, links ≥ T10@250).`);
+          })()}</li>
           <li>▸ <strong>延性剪力牆底部臨界區（Cl. 9.9.3.1）：</strong> ${wallCritZone}。</li>
+          <li>▸ <strong>${L("豎筋錨固與搭接（Cl. 8.4 / Table 8.4）：", "Vert. Bar Anchorage &amp; Lap (Cl. 8.4 / Table 8.4):")}</strong> ${L(`T${dia} 受壓 lb,c = <strong>${Math.ceil(calcLb(fcu, fy, false, dia).lb)} mm</strong>（${Math.ceil(calcLb(fcu, fy, false, dia).mult)}φ，受壓搭接 1.25× ≈ ${Math.ceil(calcLb(fcu, fy, false, dia).lb * 1.25)} mm）；受拉 lb,t = <strong>${Math.ceil(calcLb(fcu, fy, true, dia).lb)} mm</strong>（${Math.ceil(calcLb(fcu, fy, true, dia).mult)}φ）。`, `T${dia} comp. lb,c = <strong>${Math.ceil(calcLb(fcu, fy, false, dia).lb)} mm</strong> (${Math.ceil(calcLb(fcu, fy, false, dia).mult)}φ; comp. lap 1.25× ≈ ${Math.ceil(calcLb(fcu, fy, false, dia).lb * 1.25)} mm); tension lb,t = <strong>${Math.ceil(calcLb(fcu, fy, true, dia).lb)} mm</strong> (${Math.ceil(calcLb(fcu, fy, true, dia).mult)}φ).`)}</li>
         </div>
       `);
     }
@@ -18595,10 +18773,12 @@ window.RC_CALCULATORS = (function () {
       });
     }
     const extraSlabLoads = (CALC_STATE.slab && Array.isArray(CALC_STATE.slab.extraLoads)) ? CALC_STATE.slab.extraLoads : null;
+    const adsecSection = (lastAdSecTelemetry && lastAdSecTelemetry.kind === lastCalcTelemetry.tab) ? lastAdSecTelemetry : null;
     return {
       ...lastCalcTelemetry,
       inputs,
-      extraSlabLoads
+      extraSlabLoads,
+      adsecSection
     };
   }
 
@@ -20429,7 +20609,11 @@ window.HKIE_AI_ASSISTANT = (function () {
       `Active Calculator: ${meta.en} (${meta.zh})`,
       `Overall Status: ${snap.allOk ? "ALL PASS" : "FAIL / OVERLOADED"} (Peak Util = ${(snap.maxRatio * 100).toFixed(1)}%)`
     ];
-    if (snap.inputs && Object.keys(snap.inputs).length) {
+    if (snap.adsecSection) {
+      const a = snap.adsecSection;
+      const dimStr = a.shape === "circle" ? `Ø${a.D} mm` : `${a.B}×${a.H} mm`;
+      lines.push(`Oasys AdSec Custom Section Mode: shape=${a.shape} (${dimStr}), C${a.fcu}/fy=${a.fy}, model=${a.model === "fig61" ? "CoP Fig.6.1" : "CoP Fig.3.8"}, Rebar=${a.rebarSummary} (${a.barCount} bars, Asc=${a.Asc} mm², ρ=${a.rhoPct}%), Loads=(N=${a.N} kN, Mxx=${a.Mxx} kNm, Myy=${a.Myy} kNm), Nuz=${a.Nuz} kN, Nt=${a.Nt} kN, Biaxial Util=${a.utilPct}%`);
+    } else if (snap.inputs && Object.keys(snap.inputs).length) {
       const compactInputs = Object.keys(snap.inputs).slice(0, 24).map(k => `${k}=${snap.inputs[k]}`).join(", ");
       lines.push(`Inputs: ${compactInputs}`);
     }
@@ -22661,25 +22845,25 @@ window.HKIE_AI_ASSISTANT = (function () {
                 class="text-left bg-white hover:bg-indigo-50/60 border border-indigo-200 hover:border-indigo-400 rounded-xl p-3.5 transition shadow-2xs group">
                 <div class="text-xs font-mono font-bold text-indigo-700 mb-1">HA Sec. 3.0</div>
                 <div class="text-sm font-extrabold text-slate-900 group-hover:text-indigo-800">${L("梁 Beam", "Beam")}</div>
-                <div class="text-[11px] text-slate-500 mt-1">${L("荷載 M/V 圖、ULS/SLS 撓度與裂縫", "Load SFD/BMD, ULS/SLS &amp; rebar")}</div>
+                <div class="text-[11px] text-slate-500 mt-1">${L("分離式 ULS/SLS 剪力彎矩互動圖與配筋", "Split ULS/SLS interactive SFD/BMD &amp; rebar")}</div>
               </button>
               <button type="button" data-open-calc="slab"
                 class="text-left bg-white hover:bg-blue-50/60 border border-blue-200 hover:border-blue-400 rounded-xl p-3.5 transition shadow-2xs group">
                 <div class="text-xs font-mono font-bold text-blue-700 mb-1">HA Sec. 4.0</div>
                 <div class="text-sm font-extrabold text-slate-900 group-hover:text-blue-800">${L("板 Slab", "Slab")}</div>
-                <div class="text-[11px] text-slate-500 mt-1">${L("雙向板 9 類條件、點／線荷載 (Cl. 6.1.3.2(b)) 與 SLS", "2-way 9 cases, Point/Line loads (Cl. 6.1.3.2(b)) &amp; SLS")}</div>
+                <div class="text-[11px] text-slate-500 mt-1">${L("雙向板 9 類條件、點／線荷載與懸挑 Cl. 9.4", "2-way 9 cases, Point/Line loads &amp; Cl. 9.4")}</div>
               </button>
               <button type="button" data-open-calc="column"
                 class="text-left bg-white hover:bg-emerald-50/60 border border-emerald-200 hover:border-emerald-400 rounded-xl p-3.5 transition shadow-2xs group">
-                <div class="text-xs font-mono font-bold text-emerald-700 mb-1">HA Sec. 5.0</div>
+                <div class="text-xs font-mono font-bold text-emerald-700 mb-1">HA Sec. 5.0 · AdSec</div>
                 <div class="text-sm font-extrabold text-slate-900 group-hover:text-emerald-800">${L("柱 Column", "Column")}</div>
-                <div class="text-[11px] text-slate-500 mt-1">${L("細長柱、雙向偏壓與 N-M 曲線", "Slenderness, biaxial &amp; N-M curve")}</div>
+                <div class="text-[11px] text-slate-500 mt-1">${L("細長柱 + AdSec 自訂截面（圓/L/T/C）與配筋", "Slenderness + AdSec custom section &amp; rebar")}</div>
               </button>
               <button type="button" data-open-calc="wall"
                 class="text-left bg-white hover:bg-amber-50/60 border border-amber-200 hover:border-amber-400 rounded-xl p-3.5 transition shadow-2xs group">
-                <div class="text-xs font-mono font-bold text-amber-700 mb-1">HA Sec. 7.0</div>
+                <div class="text-xs font-mono font-bold text-amber-700 mb-1">HA Sec. 7.0 · AdSec</div>
                 <div class="text-sm font-extrabold text-slate-900 group-hover:text-amber-800">${L("牆 Wall", "Wall")}</div>
-                <div class="text-[11px] text-slate-500 mt-1">${L("整體牆 N-Mx、條帶法與細部檢核", "Integral N-Mx, strips &amp; detailing")}</div>
+                <div class="text-[11px] text-slate-500 mt-1">${L("整體牆 Ncr/CBE + AdSec 核筒牆與暗柱配筋", "Integral Ncr/CBE + AdSec core wall &amp; CBE")}</div>
               </button>
               <button type="button" data-open-calc="punching"
                 class="text-left bg-white hover:bg-rose-50/60 border border-rose-200 hover:border-rose-400 rounded-xl p-3.5 transition shadow-2xs group">
